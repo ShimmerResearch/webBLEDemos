@@ -9,7 +9,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-const SDK_VERSION = '0.5.27';
+const SDK_VERSION = '0.5.29';
 
 /**
  * Container for a single decoded sensor frame.
@@ -3187,9 +3187,13 @@ function verisenseStreamCsvLayout(sensorId, sample) {
             // SensorMAX32674 (algorithm hub). Its accel is raw only.
             return layout(key, 'AlgoHub', sensorId, [
                 ...tripleColumns('HubAccel', (s) => s?.accel, first, '', false),
+                // The hub reports HR and SpO2 in tenths (DEV-1611); the _raw columns
+                // carry those wire values.
                 { header: 'HR', unit: 'bpm', get: (s) => s?.hr },
+                { header: 'HR_raw', unit: '0.1 bpm', get: (s) => s?.hrRaw },
                 { header: 'HR_confidence', unit: '%', get: (s) => s?.hrConfidence },
                 { header: 'SpO2', unit: '%', get: (s) => s?.spo2 },
+                { header: 'SpO2_raw', unit: '0.1 %', get: (s) => s?.spo2Raw },
                 { header: 'SpO2_confidence', unit: '%', get: (s) => s?.spo2Confidence },
                 { header: 'ActivityClass', unit: '', get: (s) => s?.activityClass },
                 { header: 'SCD_ContactState', unit: '', get: (s) => s?.scdContactState },
@@ -34596,12 +34600,17 @@ const VERISENSE_OPERATIONAL_FIELD_SCHEMA = [
     {
         key: 'ALGO_REPORT_MODE',
         label: 'Algo Report Mode',
-        desc: 'Sensor-hub report mode',
+        // 0 is not a sensorhub_report_mode_t: the firmware hands it to the hub as
+        // algorithm mode 0, which runs nothing, and the hub then sends no samples
+        // at all - no algorithm output and no raw PPG (DEV-1610). A blank config
+        // holds 0, so it is listed rather than shown as an unknown value.
+        desc: 'Sensor-hub report mode. Off (0) means the hub sends no samples: no heart rate and no PPG.',
         kind: 'bit',
         index: OP_IDX.ALGO_REPORT_MODE_RATE,
         shift: 0,
         width: 2,
         options: [
+            [0, 'Off (no samples)'],
             [1, 'Basic'],
             [2, 'Extended'],
         ],
@@ -35248,7 +35257,18 @@ const VERISENSE_SENSOR_RATE_DEFAULT_GROUPS = [
         enableKeys: ['SKIN_TEMP_EN'],
         fields: [{ key: 'SKIN_TEMP_SAMPLE_RATE', on: 5, off: 0 }],
     },
-    { enableKeys: ['ALGO_HUB_EN'], fields: [{ key: 'ALGO_OP_MODE', on: 1, off: 0 }] },
+    // The algorithm hub needs all three to produce anything (DEV-1611): WHRM,
+    // because Raw op mode reads full scale; a report mode, because 0 runs no
+    // algorithm and the hub sends no samples; and the AEC loop, without which
+    // the PPG front end saturates.
+    {
+        enableKeys: ['ALGO_HUB_EN'],
+        fields: [
+            { key: 'ALGO_OP_MODE', on: 1, off: 0 },
+            { key: 'ALGO_REPORT_MODE', on: 1, off: 0 },
+            { key: 'ALGO_AEC_ENABLE', on: 1, off: 0 },
+        ],
+    },
 ];
 /** Resolve a rate-default field to its concrete schema key for the given IMU
  * generation, or null when the field has no key for that generation. */
@@ -35391,6 +35411,105 @@ function expectedVerisenseStreamSensorIdsFromConfig(op, opts) {
         }
     }
     return expectedVerisenseStreamSensorIds(enables, opts);
+}
+// ---------------------------------------------------------------------------
+// Second-generation algorithm hub: PPG needs the algorithm (DEV-1610/1611)
+// ---------------------------------------------------------------------------
+/** The sensor-enable keys of the PPG channels; any one of them starts the PPG
+ * stream (id 4). */
+const VERISENSE_PPG_ENABLE_KEYS = [
+    'PPG_GREEN_EN',
+    'PPG_RED_EN',
+    'PPG_IR_EN',
+    'PPG_BLUE_EN',
+];
+/**
+ * The first firmware on which a Pulse+ with the MAX32674C algorithm hub
+ * (SR68-9 and later) streams raw PPG without the hub's algorithm running.
+ * `null` while no release carries the fix (DEV-1610): until then every
+ * firmware needs it.
+ *
+ * On those boards the MAX86176 is wired to the hub, and up to v2.01.005 the hub
+ * measures nothing unless its algorithm runs: a PPG channel enabled on its own,
+ * or with the algorithm in report mode 0, streams no samples at all.
+ */
+const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW = null;
+/**
+ * Whether raw PPG on this sensor needs the algorithm hub running
+ * (`ALGO_HUB_EN`, with a report mode and AEC; see
+ * {@link VERISENSE_SENSOR_RATE_DEFAULT_GROUPS}).
+ *
+ * True on a second-generation Pulse+ (SR68-9 and later) whose firmware is
+ * older than {@link VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW}, or of
+ * unknown version. False on every other board, and when the hardware is
+ * unknown: a model that may have no hub is never given one.
+ *
+ * `fixedFrom` defaults to that constant; a test, or a host that knows of a
+ * newer release, can pass another.
+ */
+function verisensePpgNeedsAlgorithmHub(hardware, fw, fixedFrom = VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW) {
+    const hw = getVerisenseHardwareRevision(hardware);
+    if (!hw || hw.major !== 68 || !isVerisenseSecondGenerationHardware(hw.major, hw.minor)) {
+        return false;
+    }
+    if (!getVerisenseHardwareSensorSupport(hw.major, hw.minor).algorithmHub)
+        return false;
+    if (!fixedFrom || !fw)
+        return true;
+    return compareVerisenseFirmwareVersion(fw, fixedFrom) < 0;
+}
+function opBit(op, key) {
+    const f = VERISENSE_SENSOR_ENABLE_FIELDS.find((e) => e.key === key);
+    return !!f && (((op[f.index] ?? 0) >> f.shift) & 0x01) === 1;
+}
+function opFieldValue(op, key) {
+    const f = VERISENSE_OPERATIONAL_FIELD_SCHEMA.find((e) => e.key === key);
+    return f ? readVerisenseOperationalFieldValue(op, f) : 0;
+}
+/**
+ * Settings in an operational config that leave a second-generation Pulse+
+ * streaming nothing from its algorithm hub, or no PPG. Returns an empty list
+ * when there is nothing to say, and for a board known to have no hub.
+ *
+ * Nothing is changed: a host shows the messages (before a write, say) and the
+ * user decides. Editors can avoid the last two altogether by seeding the
+ * defaults in {@link VERISENSE_SENSOR_RATE_DEFAULT_GROUPS} when the hub is
+ * ticked.
+ */
+function checkVerisenseAlgorithmHubConfig(op, ctx = {}) {
+    const issues = [];
+    if (!op || op.length <= OP_IDX.ALGO_CONTROL)
+        return issues;
+    const hw = getVerisenseHardwareRevision(ctx.hardware);
+    if (hw && !getVerisenseHardwareSensorSupport(hw.major, hw.minor).algorithmHub)
+        return issues;
+    const hubOn = opBit(op, 'ALGO_HUB_EN');
+    const ppgOn = VERISENSE_PPG_ENABLE_KEYS.some((k) => opBit(op, k));
+    if (ppgOn && !hubOn && verisensePpgNeedsAlgorithmHub(ctx.hardware, ctx.firmware)) {
+        issues.push({
+            code: 'ppg-without-algorithm-hub',
+            message: 'PPG will be empty: on this firmware the algorithm hub measures PPG only while its ' +
+                'algorithm runs. Turn on Algorithm Hub as well.',
+        });
+    }
+    if (hubOn && opFieldValue(op, 'ALGO_REPORT_MODE') === 0) {
+        issues.push({
+            code: 'algorithm-report-mode-off',
+            message: 'Algorithm Hub is on with Algo Report Mode off (0), so the hub sends no samples: no ' +
+                'heart rate and no PPG. Set Algo Report Mode to Basic.',
+        });
+    }
+    // HARDWARE-VERIFY: saturation was seen on an SR68-10 (v2.01.005) with the
+    // Raw op mode, where the AEC loop does not run (every value 0xB7FFFF). WHRM
+    // with AEC off is taken to do the same and has not been run.
+    if (hubOn && opFieldValue(op, 'ALGO_AEC_ENABLE') === 0) {
+        issues.push({
+            code: 'algorithm-aec-off',
+            message: 'Algorithm Hub is on with AEC off, so the PPG front end saturates and the PPG reads ' +
+                'full scale. Enable Algo Auto Exposure Control (AEC).',
+        });
+    }
+    return issues;
 }
 
 /**
@@ -36725,6 +36844,14 @@ class SensorVD6283 extends SensorBase {
 SensorVD6283.NUM_CHANNELS = 6;
 SensorVD6283.BYTES_PER_SAMPLE = 18;
 
+/**
+ * The MAX32674C WearableSuite reports heart rate in tenths of a bpm and SpO2 in
+ * tenths of a percent, and the firmware forwards both unchanged
+ * (`hal_algoHubStream.c` `appendAlgoSample`). The NeuroLynQ node divides by
+ * the same factor (`nlq_hr.c`), and the firmware's hub parser notes SpO2 as
+ * "already x10" (`sensorhub_api.c` `whrm_wspo2_suite_data_rx_mode1`).
+ */
+const MAX32674_TENTHS_PER_UNIT = 10;
 function u16le(bytes, off) {
     return (bytes[off] & 0xff) | ((bytes[off + 1] & 0xff) << 8);
 }
@@ -36734,6 +36861,10 @@ function u16le(bytes, off) {
  * Data block payload = [sampleCount:1] then sampleCount x 14 bytes:
  *   accel x,y,z : 3 x i16 (6) | hr u16 (2) | hr_conf u8 (1) |
  *   spo2 u16 (2) | spo2_conf u8 (1) | activity u8 (1) | scd_contact u8 (1)
+ *
+ * `hr` and `spo2` are in tenths on the wire (see {@link MAX32674_TENTHS_PER_UNIT});
+ * the sample carries them in bpm and %, with the wire values in `hrRaw` and
+ * `spo2Raw`.
  *
  * Raw PPG is reported separately under the PPG sensor id (4).
  */
@@ -36752,6 +36883,8 @@ class SensorMAX32674 extends SensorBase {
         const out = [];
         for (let i = 0; i < n; i++) {
             const base = 1 + i * SensorMAX32674.BYTES_PER_SAMPLE;
+            const hrRaw = u16le(sensorPayloadBytes, base + 6);
+            const spo2Raw = u16le(sensorPayloadBytes, base + 9);
             out.push({
                 accel: {
                     raw: [
@@ -36760,9 +36893,11 @@ class SensorMAX32674 extends SensorBase {
                         i16le$1(sensorPayloadBytes, base + 4),
                     ],
                 },
-                hr: u16le(sensorPayloadBytes, base + 6),
+                hr: hrRaw / MAX32674_TENTHS_PER_UNIT,
+                hrRaw,
                 hrConfidence: sensorPayloadBytes[base + 8] ?? 0,
-                spo2: u16le(sensorPayloadBytes, base + 9),
+                spo2: spo2Raw / MAX32674_TENTHS_PER_UNIT,
+                spo2Raw,
                 spo2Confidence: sensorPayloadBytes[base + 11] ?? 0,
                 activityClass: sensorPayloadBytes[base + 12] ?? 0,
                 scdContactState: sensorPayloadBytes[base + 13] ?? 0,
@@ -41355,6 +41490,7 @@ exports.LOG_TRIGGER_OPTIONS = LOG_TRIGGER_OPTIONS;
 exports.LSM6DSV_ODR = LSM6DSV_ODR;
 exports.LogStartRefusedError = LogStartRefusedError;
 exports.LoopbackTransport = LoopbackTransport;
+exports.MAX32674_TENTHS_PER_UNIT = MAX32674_TENTHS_PER_UNIT;
 exports.MAX_CALIB_DUMP_BYTES = MAX_CALIB_DUMP_BYTES;
 exports.MAX_WINDOW_DIVISOR = MAX_WINDOW_DIVISOR;
 exports.NEED_MORE = NEED_MORE;
@@ -41556,6 +41692,7 @@ exports.VERISENSE_DFU_RETRY_DELAY_MS = VERISENSE_DFU_RETRY_DELAY_MS;
 exports.VERISENSE_DFU_ROUTINE_LOG_REGEX = VERISENSE_DFU_ROUTINE_LOG_REGEX;
 exports.VERISENSE_DFU_SET_MODE_TIMEOUT_MS = VERISENSE_DFU_SET_MODE_TIMEOUT_MS;
 exports.VERISENSE_DFU_TRANSIENT_ERROR_REGEX = VERISENSE_DFU_TRANSIENT_ERROR_REGEX;
+exports.VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW = VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW;
 exports.VERISENSE_HW_MAJOR_FRIENDLY_NAMES = VERISENSE_HW_MAJOR_FRIENDLY_NAMES;
 exports.VERISENSE_MAX_PLAUSIBLE_UNIX_SECONDS = VERISENSE_MAX_PLAUSIBLE_UNIX_SECONDS;
 exports.VERISENSE_OPERATIONAL_FIELD_FALLBACK_GROUP_ID = VERISENSE_OPERATIONAL_FIELD_FALLBACK_GROUP_ID;
@@ -41563,6 +41700,7 @@ exports.VERISENSE_OPERATIONAL_FIELD_GROUPS = VERISENSE_OPERATIONAL_FIELD_GROUPS;
 exports.VERISENSE_OPERATIONAL_FIELD_GROUP_SENSOR = VERISENSE_OPERATIONAL_FIELD_GROUP_SENSOR;
 exports.VERISENSE_OPERATIONAL_FIELD_SCHEMA = VERISENSE_OPERATIONAL_FIELD_SCHEMA;
 exports.VERISENSE_OP_CONFIG_BYTE_SIZE = VERISENSE_OP_CONFIG_BYTE_SIZE;
+exports.VERISENSE_PPG_ENABLE_KEYS = VERISENSE_PPG_ENABLE_KEYS;
 exports.VERISENSE_SENSOR_ENABLE_FIELDS = VERISENSE_SENSOR_ENABLE_FIELDS;
 exports.VERISENSE_SENSOR_RATE_DEFAULT_GROUPS = VERISENSE_SENSOR_RATE_DEFAULT_GROUPS;
 exports.VERISENSE_SERIAL_DFU_OBJECT_ATTEMPTS = VERISENSE_SERIAL_DFU_OBJECT_ATTEMPTS;
@@ -41655,6 +41793,7 @@ exports.channelLayoutDiffersByGeneration = channelLayoutDiffersByGeneration;
 exports.checkConfigBytesValid = checkConfigBytesValid;
 exports.checkImuRateCoversPacketRate = checkImuRateCoversPacketRate;
 exports.checkSensorRules = checkSensorRules;
+exports.checkVerisenseAlgorithmHubConfig = checkVerisenseAlgorithmHubConfig;
 exports.checkWrAccelRateCoversPacketRate = checkWrAccelRateCoversPacketRate;
 exports.classifyBaseResponse = classifyBaseResponse;
 exports.classifyFactoryTestAckPacket = classifyFactoryTestAckPacket;
@@ -41981,6 +42120,7 @@ exports.verifyCrc = verifyCrc;
 exports.verisenseDeviceFileTag = verisenseDeviceFileTag;
 exports.verisenseDfuAttemptLabel = verisenseDfuAttemptLabel;
 exports.verisenseFactoryTestReportToCsvRows = verisenseFactoryTestReportToCsvRows;
+exports.verisensePpgNeedsAlgorithmHub = verisensePpgNeedsAlgorithmHub;
 exports.verisenseStreamCsvKey = verisenseStreamCsvKey;
 exports.verisenseStreamCsvLayout = verisenseStreamCsvLayout;
 exports.whenIf820OtaDeviceIdle = whenIf820OtaDeviceIdle;
