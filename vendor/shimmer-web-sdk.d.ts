@@ -2525,6 +2525,11 @@ declare const VERISENSE_PPG_ENABLE_KEYS: readonly string[];
  * On those boards the MAX86176 is wired to the hub, and up to v2.01.005 the hub
  * measures nothing unless its algorithm runs: a PPG channel enabled on its own,
  * or with the algorithm in report mode 0, streams no samples at all.
+ *
+ * The fix runs the hub's algorithm for every PPG start, never hands the hub
+ * report mode 0, and turns AEC on whenever PPG runs. So on that firmware PPG
+ * needs no Algorithm Hub tick, and report mode 0 or AEC off with PPG on no
+ * longer leave the hub silent or saturated ({@link checkVerisenseAlgorithmHubConfig}).
  */
 declare const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW: VerisenseFirmwareVersion | null;
 /**
@@ -2566,6 +2571,9 @@ interface VerisenseAlgorithmHubConfigIssue {
 declare function checkVerisenseAlgorithmHubConfig(op: Uint8Array | null | undefined, ctx?: {
     hardware?: VerisenseHardwareRevisionSource | null;
     firmware?: Partial<VerisenseFirmwareVersion> | null;
+    /** As for {@link verisensePpgNeedsAlgorithmHub}; defaults to
+     * {@link VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW}. */
+    fixedFrom?: VerisenseFirmwareVersion | null;
 }): VerisenseAlgorithmHubConfigIssue[];
 
 /**
