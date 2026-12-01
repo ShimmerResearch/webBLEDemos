@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.27";
+declare const SDK_VERSION = "0.5.43";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -533,11 +533,24 @@ interface WebBluetoothTransportOptions {
     device?: BluetoothDevice | null;
     /**
      * Default acknowledgement mode for {@link write} when the per-write option is
-     * unset. `true` → write-with-response (`writeValue`); `false` →
-     * write-without-response when the characteristic supports it, else
-     * `writeValue`.
+     * unset. `true` → `writeValue`, which a browser sends with response where
+     * the characteristic takes that and without response where it takes only
+     * that; `false` → write-without-response when the characteristic supports
+     * it, else `writeValue`.
      */
     defaultWriteWithResponse?: boolean;
+    /**
+     * The most bytes one GATT write may carry, whatever the link's MTU allows.
+     * A longer {@link WebBluetoothTransport.write} goes out as pieces of at most
+     * this many bytes, in order, each awaited before the next. The device reads
+     * them as one byte stream.
+     *
+     * Omitted, each write goes out whole, as one GATT write. Set it when the
+     * peripheral cannot take what the MTU says it can: a Shimmer3R's IF820 on
+     * module firmware v1.4.16.16 never answers a write of 64 bytes or more
+     * (`SHIMMER3R_DEFAULTS.BLE_MAX_WRITE_BYTES`).
+     */
+    maxWriteBytes?: number;
     /** Enable verbose console logging. */
     debug?: boolean;
     /** Log tag prefix. Defaults to `[WebBluetoothTransport]`. */
@@ -568,6 +581,9 @@ declare class WebBluetoothTransport implements ShimmerTransport {
     private readonly _rxFlowCharUUID?;
     private readonly _requestDeviceOptions?;
     private readonly _defaultWriteWithResponse;
+    private readonly _maxWriteBytes;
+    /** The writes, one after another, so the pieces of two never interleave. */
+    private _writing;
     private readonly _debug;
     private readonly _logTag;
     private _device;
@@ -612,7 +628,19 @@ declare class WebBluetoothTransport implements ShimmerTransport {
      */
     private _resolveNotifyCharacteristic;
     disconnect(): Promise<void>;
+    /**
+     * Send `data` to the write characteristic.
+     *
+     * Writes go out one after another, in the order they were called: a write
+     * starts once the one before it has finished, failed or not, so the pieces
+     * of two writes never interleave. With
+     * {@link WebBluetoothTransportOptions.maxWriteBytes} set, a longer write goes
+     * as pieces of at most that many bytes, each awaited before the next. A piece
+     * that fails fails the write, and the pieces after it are not sent.
+     */
     write(data: Uint8Array, opts?: TransportWriteOptions): Promise<void>;
+    /** One GATT write. */
+    private _writeOne;
     onNotify(cb: (data: Uint8Array) => void): Unsubscribe;
     /**
      * Subscribe to flow-control values from the device, when
@@ -679,17 +707,18 @@ interface WebSerialTransportOptions {
      */
     openTimeoutMs?: number;
     /**
-     * DTR (data-terminal-ready) line state asserted right after the port opens.
-     * Defaults to TRUE together with {@link requestToSend}: the Shimmer
-     * single-slot dock wires the docked sensor's reset to the COM-port control
-     * lines and holds the sensor in RESET until both DTR and RTS are asserted,
-     * and asserted lines are also the safe norm for USB-CDC devices (hardware
-     * that ignores them behaves the same either way). Set false only for
-     * hardware that needs the line deasserted.
+     * DTR (data-terminal-ready) line state set right after the port opens. By
+     * default it is what Consensys opens the port with, from the port's USB
+     * vendor (`consensysSerialControlLines`, DEV-1636): off on an FTDI port (a
+     * Shimmer3's single dock, a Base6 or Base15), on otherwise (a Shimmer3R's
+     * USB-C port, a Classic-Bluetooth port). Until 0.5.35 it defaulted to on for
+     * every port, on the belief that the single dock holds the sensor in reset
+     * without it; a bench check on a single dock and a Base6 found neither line
+     * resets a docked sensor (1 Dec 2026, DEV-1636).
      */
     dataTerminalReady?: boolean;
-    /** RTS (request-to-send) line state asserted right after the port opens.
-     * Defaults to TRUE — see {@link dataTerminalReady}. */
+    /** RTS (request-to-send) line state set right after the port opens.
+     * Defaults to on, as Consensys opens every port. */
     requestToSend?: boolean;
     /** Enable verbose console logging. */
     debug?: boolean;
@@ -710,6 +739,7 @@ declare class WebSerialTransport implements ShimmerTransport {
     private readonly _filters;
     private readonly _allowedBluetoothServiceClassIds;
     private readonly _openTimeoutMs;
+    /** The lines the caller asked for; the rest follow the port at connect. */
     private readonly _signals;
     private _port;
     private _abort;
@@ -720,6 +750,8 @@ declare class WebSerialTransport implements ShimmerTransport {
     constructor(opts?: WebSerialTransportOptions);
     /** The underlying serial port, once opened. */
     get port(): SerialPort | null;
+    /** What the port says it is (`getInfo()`), or null where it cannot say. */
+    private _portInfo;
     /**
      * Which kind of link this transport was configured to open, for choosing the
      * right advice when Web Serial is missing.
@@ -808,6 +840,63 @@ declare class LoopbackTransport implements ShimmerTransport {
     /** The last recorded write, or undefined. */
     get lastWrite(): LoopbackWrite | undefined;
 }
+
+/**
+ * The control lines a serial port is opened with, as Consensys opens each
+ * kind of port (DEV-1636).
+ *
+ * The Java driver's `SerialPortCommJssc` asserts RTS and leaves DTR off
+ * (`setRtsOnConnect = true`, `setDtrOnConnect = false`). Consensys's docks use
+ * it as is:
+ * - the single dock's Shimmer UART, an FT2232 (0403:6010) (`BasicDock.initialiseDock`);
+ * - a Base6 or Base15's Shimmer UART, an FT4232H port (0403:6011) (`SmartDock`).
+ *
+ * The base's command port is opened with RTS on and DTR off as well
+ * (`SmartDockUart.smartDockUartConnect`, `setParams(..., true, false)`). Only a
+ * Shimmer3R's own USB-C port (0483:5710) has DTR asserted
+ * (`setDtrOnConnect(true)` in `BasicDock.initialiseDock`). A Classic-Bluetooth
+ * port is opened with jssc's defaults, both lines on (`ShimmerPC`,
+ * `setParams(115200, 8, 1, 0)`).
+ *
+ * So the rule is by the port's USB vendor: DTR off on an FTDI port, on
+ * otherwise; RTS on everywhere. shimmer-host-core opens its ports by the same
+ * rule (DEV-1634).
+ *
+ * Until 0.5.35 the SDK asserted DTR on every port (DEV-866), on the
+ * understanding that the single dock holds the sensor in reset otherwise.
+ * Consensys keeps RTS asserted and DTR off on that dock.
+ *
+ * That understanding was checked on 1 Dec 2026 and is wrong: neither line is
+ * a dock's reset. With the lines set before the port opens (pyserial, as jssc
+ * sets them), RTS on and DTR off:
+ * - in a Base6, four Shimmer3s answered MAC, version and clock on the Shimmer
+ *   UART at the first try, and the command port answered and selected each
+ *   slot;
+ * - in a single dock, a Shimmer3 (v1.01.011) and a Shimmer3R (v1.01.025)
+ *   answered the same.
+ * Raising and dropping DTR with the port open changed nothing, and the clock
+ * ran on, which a reset would have cleared. RTS off on the Shimmer3 neither
+ * held it in reset nor reset it. Recorded on DEV-1636 and shimmer-host-core#163.
+ *
+ * HARDWARE-VERIFY: the same through Web Serial end to end (Shimmer Capture web
+ * on a single dock and a Base6), which needs a person to pick the port.
+ */
+/** FTDI's USB vendor ID: a Shimmer3's single dock (an FT2232, 0403:6010) and a base (an FT4232H, 0403:6011). */
+declare const FTDI_USB_VENDOR_ID = 1027;
+/** The two control lines a serial port can drive (Web Serial `SerialOutputSignals`). */
+interface SerialControlLines {
+    dataTerminalReady: boolean;
+    requestToSend: boolean;
+}
+/**
+ * The lines Consensys opens a port with, from what the port says it is
+ * (Web Serial `SerialPort.getInfo()`): DTR off on an FTDI port, a dock or a
+ * base; on otherwise, a Shimmer3R's USB-C port, a Bluetooth port or one that
+ * gives no USB vendor. RTS on either way.
+ */
+declare function consensysSerialControlLines(info: {
+    usbVendorId?: number;
+} | null | undefined): SerialControlLines;
 
 /**
  * True if `bytes` is non-empty and every byte equals `value` (0–255). Useful for
@@ -2513,6 +2602,139 @@ declare function expectedVerisenseStreamSensorIds(enables: VerisenseStreamSensor
 declare function expectedVerisenseStreamSensorIdsFromConfig(op: Uint8Array | null | undefined, opts: {
     secondGeneration: boolean;
 }): Set<number>;
+/** The sensor-enable keys of the PPG channels; any one of them starts the PPG
+ * stream (id 4). */
+declare const VERISENSE_PPG_ENABLE_KEYS: readonly string[];
+/**
+ * The first firmware on which a Pulse+ with the MAX32674C algorithm hub
+ * (SR68-9 and later) streams raw PPG without the hub's algorithm running.
+ * `null` while no release carries the fix (DEV-1610): until then every
+ * firmware needs it.
+ *
+ * On those boards the MAX86176 is wired to the hub, and up to v2.01.005 the hub
+ * measures nothing unless its algorithm runs: a PPG channel enabled on its own,
+ * or with the algorithm in report mode 0, streams no samples at all.
+ *
+ * The fix runs the hub's algorithm for every PPG start, never hands the hub
+ * report mode 0, and turns AEC on whenever PPG runs. So on that firmware PPG
+ * needs no Algorithm Hub tick, and report mode 0 or AEC off with PPG on no
+ * longer leave the hub silent or saturated ({@link checkVerisenseAlgorithmHubConfig}).
+ */
+declare const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW: VerisenseFirmwareVersion | null;
+/**
+ * Whether raw PPG on this sensor needs the algorithm hub running
+ * (`ALGO_HUB_EN`, with a report mode and AEC; see
+ * {@link VERISENSE_SENSOR_RATE_DEFAULT_GROUPS}).
+ *
+ * True on a second-generation Pulse+ (SR68-9 and later) whose firmware is
+ * older than {@link VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW}, or of
+ * unknown version. False on every other board, and when the hardware is
+ * unknown: a model that may have no hub is never given one.
+ *
+ * `fixedFrom` defaults to that constant; a test, or a host that knows of a
+ * newer release, can pass another.
+ */
+declare function verisensePpgNeedsAlgorithmHub(hardware: VerisenseHardwareRevisionSource | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined, fixedFrom?: VerisenseFirmwareVersion | null): boolean;
+type VerisenseAlgorithmHubConfigIssueCode = 
+/** A PPG channel is on, the algorithm hub is off, and this sensor needs it
+ * for PPG ({@link verisensePpgNeedsAlgorithmHub}): PPG will be empty. */
+'ppg-without-algorithm-hub'
+/** The algorithm hub is on with report mode 0: the hub sends no samples. */
+ | 'algorithm-report-mode-off'
+/** The algorithm hub is on with AEC off: the PPG front end saturates. */
+ | 'algorithm-aec-off';
+interface VerisenseAlgorithmHubConfigIssue {
+    readonly code: VerisenseAlgorithmHubConfigIssueCode;
+    readonly message: string;
+}
+/**
+ * Settings in an operational config that leave a second-generation Pulse+
+ * streaming nothing from its algorithm hub, or no PPG. Returns an empty list
+ * when there is nothing to say, and for a board known to have no hub.
+ *
+ * A config the firmware runs the PPG for (`PPG_FW_CONTROL`, DEV-1624;
+ * {@link verisensePpgFwControlActive}) does not need the hub's algorithm, so it
+ * never gets `ppg-without-algorithm-hub`.
+ *
+ * Nothing is changed: a host shows the messages (before a write, say) and the
+ * user decides. Editors can avoid the last two altogether by seeding the
+ * defaults in {@link VERISENSE_SENSOR_RATE_DEFAULT_GROUPS} when the hub is
+ * ticked.
+ */
+declare function checkVerisenseAlgorithmHubConfig(op: Uint8Array | null | undefined, ctx?: {
+    hardware?: VerisenseHardwareRevisionSource | null;
+    firmware?: Partial<VerisenseFirmwareVersion> | null;
+    /** As for {@link verisensePpgNeedsAlgorithmHub}; defaults to
+     * {@link VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW}. */
+    fixedFrom?: VerisenseFirmwareVersion | null;
+}): VerisenseAlgorithmHubConfigIssue[];
+/**
+ * The first firmware that honours the LSM6DSV operating-mode fields
+ * (`LSM6DSV_OP_MODE_XL`, `LSM6DSV_OP_MODE_G`) and runs a rate the selected mode
+ * lacks at one it has (DEV-1638). `null` while no release carries it: until
+ * then every firmware runs both sensors in high-performance mode, and passes
+ * accel or gyro code 1 to the chip unchanged.
+ */
+declare const VERISENSE_LSM6DSV_OP_MODES_MIN_FW: VerisenseFirmwareVersion | null;
+/** `LSM6DSV_OP_MODE_XL` codes (operational-config byte 18 bits 7..6). */
+declare const VERISENSE_LSM6DSV_OP_MODE_XL: Readonly<{
+    readonly HIGH_PERFORMANCE: 0;
+    /** 2 samples averaged. */
+    readonly LOW_POWER_1: 1;
+    /** 4 samples averaged. */
+    readonly LOW_POWER_2: 2;
+    /** 8 samples averaged. */
+    readonly LOW_POWER_3: 3;
+}>;
+/** `LSM6DSV_OP_MODE_G` codes (operational-config byte 20 bit 2). */
+declare const VERISENSE_LSM6DSV_OP_MODE_G: Readonly<{
+    readonly HIGH_PERFORMANCE: 0;
+    readonly LOW_POWER: 1;
+}>;
+/**
+ * The accel rate code the firmware runs in the given mode: the code itself
+ * when the mode has that rate, otherwise the mode is kept and the rate fixed
+ * (DEV-1638, after the LSM6DSV datasheet DS13476 Table 51). High-performance
+ * has no 1.875 Hz, which runs at 7.5 Hz. Low-power has no 7.5 Hz, which runs
+ * at 15 Hz, and nothing above 240 Hz, which runs at 240 Hz. Off stays off.
+ */
+declare function verisenseLsm6dsvAccelOdrForOpMode(odrCode: number, opMode: number): number;
+/**
+ * The gyro rate code the firmware runs in the given mode, by the same rule
+ * (datasheet Table 54): code 1 is reserved and runs at 7.5 Hz in either mode,
+ * and low-power has nothing above 240 Hz.
+ */
+declare function verisenseLsm6dsvGyroOdrForOpMode(odrCode: number, opMode: number): number;
+type VerisenseLsm6dsvConfigIssueCode = 
+/** The accel rate isn't one its mode has; the firmware will run another. */
+'lsm6dsv-accel-rate-not-in-mode'
+/** The gyro rate isn't one its mode has; the firmware will run another. */
+ | 'lsm6dsv-gyro-rate-not-in-mode'
+/** A low-power mode is set, and this firmware ignores it. */
+ | 'lsm6dsv-op-mode-not-supported'
+/** Accel or gyro code 1, which this firmware passes to the chip unchanged:
+ * undefined for the accel in high-performance mode, reserved for the gyro. */
+ | 'lsm6dsv-rate-undefined-on-firmware';
+interface VerisenseLsm6dsvConfigIssue {
+    readonly code: VerisenseLsm6dsvConfigIssueCode;
+    readonly message: string;
+}
+/**
+ * LSM6DSV rate and mode settings that won't run as written (DEV-1638). Returns
+ * an empty list when there is nothing to say, when neither accel nor gyro is
+ * on, and for a board known to have no LSM6DSV.
+ *
+ * Nothing is changed: a host shows the messages, before a write say, and the
+ * user decides. The firmware applies {@link verisenseLsm6dsvAccelOdrForOpMode}
+ * and {@link verisenseLsm6dsvGyroOdrForOpMode} itself, from
+ * {@link VERISENSE_LSM6DSV_OP_MODES_MIN_FW}.
+ */
+declare function checkVerisenseLsm6dsvConfig(op: Uint8Array | null | undefined, ctx?: {
+    hardware?: VerisenseHardwareRevisionSource | null;
+    firmware?: Partial<VerisenseFirmwareVersion> | null;
+    /** Defaults to {@link VERISENSE_LSM6DSV_OP_MODES_MIN_FW}. */
+    fixedFrom?: VerisenseFirmwareVersion | null;
+}): VerisenseLsm6dsvConfigIssue[];
 
 /**
  * Verisense sensor-calibration TLV codec.
@@ -2547,6 +2769,12 @@ declare function expectedVerisenseStreamSensorIdsFromConfig(op: Uint8Array | nul
  * Calibration math (ASM-DES04 §8): output = K·R·physical + b, so the host
  * recovers physical = R⁻¹·K⁻¹·(raw − b). K is the diagonal sensitivity, R the
  * rotation into the common ASM axes, b the offset bias.
+ *
+ * The blob's `align` is already R⁻¹, the matrix to apply (the firmware seeds it
+ * so), and {@link applyImuCalibration} applies it as it is. The Java driver and
+ * shimmer-host-core hold R itself and invert it. A default written into a
+ * decoder must therefore be the applied form too (`calibrationDefaults.ts`,
+ * DEV-1633).
  */
 /**
  * Blob layout version. v2 is byte-for-byte identical in layout to v1 — the
@@ -2852,12 +3080,20 @@ declare abstract class SensorBase {
     enabled: boolean;
     /**
      * Per-device calibration read from the sensor, or null when none is available
-     * (decoders then fall back to nominal full-scale/datasheet scaling). Set via
-     * {@link applyCalibration}; subclasses read it in their calibrate routines.
+     * (decoders then fall back to the firmware's built-in default calibration).
+     * Set via {@link applyCalibration}; subclasses read it in their calibrate
+     * routines.
      */
     protected calibration: CalibrationSet | null;
     /** Supply (or clear) the device calibration set used by this decoder. */
     applyCalibration(set: CalibrationSet | null): void;
+    /**
+     * Called with the sensor's name each time a sample is calibrated with the
+     * built-in default calibration, because {@link calibration} has no block for
+     * the sensor's range (DEV-1633). VerisenseClient raises
+     * `VERISENSE_DEFAULT_CALIBRATION_WARNING` from it once per connection.
+     */
+    onDefaultCalibration: ((sensor: string) => void) | null;
     /** Reset all timestamp state (call on (re)connect or when streaming restarts). */
     resetTimestamps(): void;
     /**
@@ -3116,7 +3352,20 @@ interface LIS2DW12Sample {
  * the C# `SensorLIS2DW12.cs` implementation.
  */
 declare class SensorLIS2DW12 extends SensorBase {
+    /** Default offset, used when the device's calibration has no block for the range. */
     offset: [number, number, number];
+    /**
+     * Default alignment, used when the device's calibration has no block for the
+     * range. Applied directly, as a calibration blob's is (`applyImuCalibration`:
+     * physical = align · K⁻¹ · (raw − offset)), so it is the firmware's
+     * 1st-generation seed `SC_LIS2DW12_ALIGN_GEN1` (asm_calibration.c), the
+     * inverse of the Java driver's `DEFAULT_ALIGNMENT_MATRIX_LIS2DW12`
+     * [[0,0,1],[1,0,0],[0,1,0]]. Only a 1st-generation board records this sensor.
+     *
+     * Before SDK 0.5.36 this held the Java matrix itself, so the default gave
+     * [z, x, y] / sens where the firmware, Java and shimmer-host-core give
+     * [y, z, x] / sens (DEV-1633).
+     */
     align: [[number, number, number], [number, number, number], [number, number, number]];
     private readonly sensitivityByRange;
     range: AccelRange$1;
@@ -3201,18 +3450,30 @@ declare class SensorLSM6DSV extends SensorBase {
     accEnabled: boolean;
     gyroEnabled: boolean;
     magEnabled: boolean;
-    private accelFsG;
-    private gyroFsDps;
     private fsXlCode;
     private fsGCode;
     accelHz: number;
     gyroHz: number;
     magHz: number;
     constructor();
-    private decodeAccelFsG;
-    private decodeGyroFsDps;
     private decodeOdrHz;
     private decodeMagOutputRateHz;
+    /**
+     * The device's calibration for a sensor and range, else the firmware's
+     * built-in default for it (DEV-1633).
+     *
+     * The default is what `AsmCalib_seedDefaults` seeds, and what the Java driver
+     * and shimmer-host-core use with no calibration: no offset, Java's
+     * sensitivities (accel 1671.665922915 LSB/(m/s²) at ±2 g, halving per
+     * range; gyro 228.571428571 LSB/dps at ±125 dps, halving per range, which is
+     * ST's 4.375 mdps/LSB, DEV-874; mag 667 LSB/gauss), and the alignment the
+     * firmware seeds: [y, z, x] for the accel and gyro (`SC_LSM6DSV_ALIGN`), and
+     * [x, z, y] for the LIS2MDL (`SC_LIS2MDL_ALIGN`).
+     *
+     * Before SDK 0.5.36 the defaults here applied no alignment, scaled the accel
+     * as FS/32768 · g (0.058% high), and gave the mag as raw × 0.15 µT.
+     */
+    private calibrationFor;
     private calibrateAccel;
     private calibrateGyro;
     private calibrateMag;
@@ -3256,6 +3517,296 @@ declare class SensorLSM6DSV extends SensorBase {
     }>, sensorId: number): StreamContribution[];
 }
 
+/**
+ * Second-generation hub PPG: what the Verisense PPG block (sensor id 4) carries
+ * on a Pulse+ whose MAX86176 is read through the MAX32674C algorithm hub
+ * (SR68-9/10), and at what rate (DEV-1593, DEV-1612).
+ *
+ * | Firmware   | Block data (after the sensor id and the 3-byte end tick) |
+ * |------------|-----------------------------------------------------------|
+ * | >= 2.2.0   | `[count:u8]`, then `count` samples, each an **i24** LE for every **enabled** channel of green, IR, red, in that order (3, 6 or 9 bytes) |
+ * | >= 2.2.0 with `PPG_BOTH_PDS` | the same, but **two** i24 per enabled channel, its first photodiode then its second (6, 12 or 18 bytes; DEV-1629, below) |
+ * | <  2.2.0   | `N` samples x 9 bytes (three u24 LE words), no count; all three whichever are enabled |
+ *
+ * The enables are GEN_CFG_1 (operational-config byte 2): green 0x40, red 0x20,
+ * IR 0x10. Blue (0x04) is ignored, because the board has no blue LED.
+ *
+ * **Values (DEV-1619).** From 2.2.0 each value is the MAX86176 reading with its
+ * FIFO tag stripped and its 20-bit two's complement sign-extended: a signed
+ * 24-bit integer, -524288..524287, with exposure/ALC overflow at 524287
+ * ({@link VERISENSE_HUB_PPG_FULL_SCALE}). The columns are the true green, IR
+ * and red: green on photodiode 1, IR and red on photodiode 2.
+ *
+ * Before 2.2.0 the three words are raw FIFO words, decoded unchanged as u24,
+ * and only the first is what it is named. "IR" is green on PD3, and "red" is IR
+ * on PD2 with the FIFO tag in bits 23..20 (values near 0x16xxxx, overflow
+ * 0xB7FFFF); red is not recorded. A host warns the user
+ * ({@link verisenseHubPpgLegacyColumns},
+ * {@link VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING}).
+ *
+ * The rate is 25 Hz, or 200 Hz on firmware 2.2.0 or later with `PPG_SR`
+ * (bits 4..2 of `PPG_MODE_CONFIG2`, operational-config byte 60) at 2 or more.
+ * Earlier firmware ignores `PPG_SR` on the hub and always runs at about 25 Hz.
+ * The first-generation rule, the `PPG_SR` table divided by `SMP_AVE`,
+ * does not apply to the hub. It does apply to the firmware-controlled PPG
+ * (DEV-1624, below), up to 200 Hz.
+ *
+ * A firmware version that is unknown is treated as older than 2.2.0.
+ *
+ * HARDWARE-VERIFY: the 2.2.0 layout, its signed true-column values and the
+ * 200 Hz rate are taken from the firmware branches that add them
+ * (verisense-firmware DEV-1619 on DEV-1593 on DEV-1610), not yet from a stream
+ * decoded by this SDK on a Pulse+.
+ */
+
+/** A hub PPG channel. The MAX86176 measures these three LEDs; there is no blue. */
+type VerisenseHubPpgChannel = 'GREEN' | 'IR' | 'RED';
+/**
+ * The count of each channel a hub PPG sample carries, by name: signed from
+ * firmware 2.2.0, the raw unsigned word before it.
+ */
+type VerisenseHubPpgLedCounts = Partial<Record<VerisenseHubPpgChannel, number>>;
+/** The hub PPG channels in the order a block carries them: green, IR, red. */
+declare const VERISENSE_HUB_PPG_CHANNELS: readonly VerisenseHubPpgChannel[];
+/** Each channel's enable bit in GEN_CFG_1 (operational-config byte 2). */
+declare const VERISENSE_HUB_PPG_CHANNEL_BITS: Readonly<Record<VerisenseHubPpgChannel, number>>;
+/**
+ * The first firmware whose hub PPG block carries a count and only the enabled
+ * channels, as signed true green, IR and red, and which runs the hub at 200 Hz
+ * when `PPG_SR` asks for it (verisense-firmware 2.02.000: DEV-1593, DEV-1619
+ * and DEV-1610).
+ */
+declare const VERISENSE_HUB_PPG_CHANNELS_MIN_FW: VerisenseFirmwareVersion;
+/** The hub PPG rate in Hz on firmware before 2.2.0, and from it at `PPG_SR` 0 or 1. */
+declare const VERISENSE_HUB_PPG_RATE_HZ = 25;
+/** The hub PPG rate in Hz from firmware 2.2.0 at `PPG_SR` 2 or more. */
+declare const VERISENSE_HUB_PPG_FAST_RATE_HZ = 200;
+/** The lowest `PPG_SR` code that runs the hub at {@link VERISENSE_HUB_PPG_FAST_RATE_HZ}. */
+declare const VERISENSE_HUB_PPG_FAST_MIN_PPG_SR = 2;
+/**
+ * Full scale of a hub PPG value from firmware 2.2.0 (0x07FFFF), which is also
+ * what exposure/ALC overflow reads. The lowest value is -524288.
+ */
+declare const VERISENSE_HUB_PPG_FULL_SCALE = 524287;
+/**
+ * What a host tells the user, once per connection, when a Pulse+ on firmware
+ * before 2.2.0 streams hub PPG (DEV-1619).
+ */
+declare const VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING: string;
+/**
+ * Whether a Pulse+ hub PPG block from this firmware has the legacy columns:
+ * true before 2.2.0, when "IR" and "red" are not IR and red (see
+ * {@link VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING}). A firmware version that
+ * is unknown is taken as older. It says nothing about whether the sensor has
+ * hub PPG at all: that is the hardware's (second-generation Pulse+).
+ */
+declare function verisenseHubPpgLegacyColumns(fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * Whether the firmware sends the hub PPG block with a count and only the enabled
+ * channels (from {@link VERISENSE_HUB_PPG_CHANNELS_MIN_FW}). A host shows the
+ * user that only the enabled PPG channels are recorded when this is true. A
+ * firmware version that is unknown is taken as older.
+ */
+declare function supportsVerisenseHubPpgChannels(fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * The hub PPG channels an operational config enables (GEN_CFG_1), in block
+ * order: green, IR, red. Blue is ignored. Empty when the config is too short to
+ * hold GEN_CFG_1.
+ */
+declare function verisenseHubPpgChannels(opConfig: ArrayLike<number> | null | undefined): VerisenseHubPpgChannel[];
+/**
+ * The channels each sample of a hub PPG block carries, in order: the enabled
+ * ones from firmware 2.2.0, all three before it.
+ */
+declare function verisenseHubPpgBlockChannels(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined): VerisenseHubPpgChannel[];
+/**
+ * The hub PPG sampling rate in Hz: 200 from firmware 2.2.0 with `PPG_SR` at 2
+ * or more, otherwise 25. A config too short to hold `PPG_MODE_CONFIG2` counts
+ * as `PPG_SR` 0.
+ *
+ * When the config runs the PPG under the firmware's control
+ * ({@link verisenseHubPpgFwControl}, DEV-1624) it is instead `PPG_SR` divided
+ * by `SMP_AVE` (bytes 60 and 59), after the firmware's step-down: see
+ * {@link verisensePpgFwControlRate}. This is the rate the firmware will run
+ * the config at, so it is what a host streaming it, or previewing it, uses.
+ */
+declare function verisenseHubPpgRateHz(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined): number;
+/** GEN_CFG_3 (operational-config byte 4, payload header byte 29) bit 7: `PPG_FW_CONTROL`. */
+declare const VERISENSE_PPG_FW_CONTROL_BIT = 128;
+/**
+ * The first firmware that acts on `PPG_FW_CONTROL` and records it in stored
+ * data: verisense-firmware 2.02.000, the same release as DEV-1593 and DEV-1619.
+ */
+declare const VERISENSE_PPG_FW_CONTROL_MIN_FW: VerisenseFirmwareVersion;
+/**
+ * Whether the firmware acts on `PPG_FW_CONTROL` (from
+ * {@link VERISENSE_PPG_FW_CONTROL_MIN_FW}). A firmware version that is unknown
+ * is taken as older.
+ */
+declare function supportsVerisensePpgFwControl(fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * `PPG_SR` in Hz, by code: bits 4..2 of `PPG_MODE_CONFIG2` (operational-config
+ * byte 60, payload header byte 21). The first-generation table, which the
+ * firmware-controlled PPG reads with the same meaning.
+ */
+declare const VERISENSE_PPG_SR_HZ: readonly number[];
+/**
+ * The samples `SMP_AVE` averages into one, by code: bits 7..5 of
+ * `PPG_FIFO_CONFIG` (operational-config byte 59, payload header byte 22).
+ * Codes 5..7 are all 32.
+ */
+declare const VERISENSE_PPG_SMP_AVE: readonly number[];
+/** The MAX86176 frame clock the firmware-controlled PPG runs on (`FR_CLK_SEL` 0), in Hz. */
+declare const VERISENSE_PPG_FW_CONTROL_FRAME_CLK_HZ = 32000;
+/**
+ * The frame clocks one frame of the firmware-controlled PPG takes. Its frame
+ * divider, 32000 × `SMP_AVE` / `PPG_SR`, has to be greater, so the firmware
+ * steps `PPG_SR` down until it is ({@link verisensePpgFwControlRate}).
+ */
+declare const VERISENSE_PPG_FW_CONTROL_FRAME_CLOCKS = 133;
+/** The rate of the firmware-controlled PPG for a `PPG_SR` / `SMP_AVE` pair. */
+interface VerisensePpgFwControlRate {
+    /** The `PPG_SR` code the firmware runs: the one asked for, or lower after the step-down. */
+    readonly ppgSr: number;
+    /** The `SMP_AVE` code, as asked for. The step-down never changes it. */
+    readonly smpAve: number;
+    /** The id-4 rate in Hz: the `PPG_SR` run, in Hz, divided by `SMP_AVE`. */
+    readonly rateHz: number;
+    /** The rate the two codes ask for, in Hz, before any step-down. */
+    readonly requestedHz: number;
+}
+/**
+ * The rate the firmware-controlled PPG (DEV-1624) runs at for the `PPG_SR` and
+ * `SMP_AVE` codes of an operational config (bytes 60 bits 4..2 and 59 bits
+ * 7..5): the first-generation rule, `PPG_SR` in Hz
+ * ({@link VERISENSE_PPG_SR_HZ}) divided by `SMP_AVE`
+ * ({@link VERISENSE_PPG_SMP_AVE}).
+ *
+ * A rate the MAX86176 cannot keep up with is stepped down as the firmware does
+ * it: `PPG_SR` one code at a time, `SMP_AVE` kept, while the frame divider
+ * 32000 × `SMP_AVE` / `PPG_SR` is
+ * {@link VERISENSE_PPG_FW_CONTROL_FRAME_CLOCKS} (133) or less. So the fastest
+ * rate is 200 Hz: `PPG_SR` 400 Hz with `SMP_AVE` 1 runs at 200 Hz, and 1000 Hz
+ * with `SMP_AVE` 4 at 800 / 4. `PPG_SR` code 0 always fits.
+ *
+ * A host predicting the rate of a config it writes (streaming, a preview) uses
+ * this. Stored data needs no step-down, because payload header byte 21 holds
+ * the `PPG_SR` the firmware ran: {@link decodeVerisensePpgFwControlHeader}
+ * divides the header's codes as they are.
+ *
+ * Codes outside 0..7 are taken modulo 8.
+ */
+declare function verisensePpgFwControlRate(ppgSr: number, smpAve: number): VerisensePpgFwControlRate;
+/**
+ * For a hub PPG decoder, whose hardware is already known to be a
+ * second-generation Pulse+: whether this operational config runs the PPG under
+ * the firmware's control on this firmware. A host that does not know the
+ * hardware uses {@link verisensePpgFwControlActive}.
+ */
+declare function verisenseHubPpgFwControl(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * Whether a sensor with this operational config, firmware and hardware runs its
+ * PPG under the firmware's control (DEV-1624): `PPG_FW_CONTROL` set,
+ * `ALGO_HUB_EN` clear, green, IR or red enabled, firmware 2.2.0 or later, and a
+ * second-generation Pulse+ (SR68-9/10).
+ *
+ * When it is true the hub PPG runs at `PPG_SR` / `SMP_AVE`, up to 200 Hz
+ * ({@link verisenseHubPpgRateHz}), and there is no algorithm output (id 8). An
+ * unknown firmware or hardware gives false, as does a config too short to hold
+ * GEN_CFG_3.
+ */
+declare function verisensePpgFwControlActive(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined, hardware: VerisenseHardwareRevisionSource | null | undefined): boolean;
+/** Each LED's drive in mA, by channel. */
+type VerisenseHubPpgLedMa = Record<VerisenseHubPpgChannel, number>;
+/** What a stored payload's header says about the firmware-controlled PPG. */
+interface VerisensePpgFwControlHeader {
+    /** Whether the payload's PPG (id 4) was run by the firmware, with no algorithm. */
+    readonly active: boolean;
+    /**
+     * The LED drive in mA when the payload was packaged, from header bytes
+     * 23..27. It is the value at packaging, so the AGC may have stepped during
+     * the payload. Null when {@link active} is false.
+     */
+    readonly ledMa: VerisenseHubPpgLedMa | null;
+    /**
+     * The payload's id-4 rate in Hz: `PPG_SR` from header byte 21 (bits 4..2)
+     * divided by `SMP_AVE` from header byte 22 (bits 7..5). Byte 21 holds the
+     * `PPG_SR` the firmware ran, so there is no step-down to apply. The samples
+     * of an id-4 block are 1 / rate apart, the last at the block's end time.
+     * Null when {@link active} is false.
+     */
+    readonly rateHz: number | null;
+}
+/**
+ * Read a stored payload's header for the firmware-controlled PPG (DEV-1624).
+ * `header` starts at payload header byte 0 (`PAYLOAD_INDEX`) and must reach
+ * byte 29.
+ *
+ * Active means all of these:
+ * - firmware 2.2.0 or later (header bytes 6..9);
+ * - a second-generation Pulse+ (bytes 15 and 16);
+ * - byte 29, a copy of GEN_CFG_3, with bit 7 set and bit 5 (`ALGO_HUB_EN`) clear;
+ * - green, IR or red in byte 17.
+ *
+ * Earlier firmware copies a set bit 7 into byte 29 without acting on it, so its
+ * payloads are never active.
+ *
+ * When active, `ledMa` is each LED's drive from bytes 23..25 (the codes) and 27
+ * (the ranges), and `rateHz` is `PPG_SR` (byte 21) over `SMP_AVE` (byte 22),
+ * as recorded: the firmware writes the `PPG_SR` it ran, so no step-down
+ * applies. Otherwise both are null, since those bytes are 0 or hold something
+ * else. A header too short to hold byte 29 is not active.
+ */
+declare function decodeVerisensePpgFwControlHeader(header: ArrayLike<number> | null | undefined): VerisensePpgFwControlHeader;
+/** GEN_CFG_3 (operational-config byte 4, payload header byte 29) bit 6: `PPG_BOTH_PDS`. */
+declare const VERISENSE_PPG_BOTH_PDS_BIT = 64;
+/**
+ * The first firmware that acts on `PPG_BOTH_PDS`: verisense-firmware 2.02.000,
+ * the same release as DEV-1593, DEV-1619 and DEV-1624.
+ */
+declare const VERISENSE_PPG_BOTH_PDS_MIN_FW: VerisenseFirmwareVersion;
+/**
+ * Each colour's two photodiodes, in the order a block with `PPG_BOTH_PDS`
+ * carries them: first the one gain control regulates, which is also the one
+ * recorded without the bit, then the other.
+ */
+declare const VERISENSE_HUB_PPG_PHOTODIODES: Readonly<Record<VerisenseHubPpgChannel, readonly [string, string]>>;
+/**
+ * Whether the firmware acts on `PPG_BOTH_PDS` (from
+ * {@link VERISENSE_PPG_BOTH_PDS_MIN_FW}). A firmware version that is unknown
+ * is taken as older.
+ */
+declare function supportsVerisensePpgBothPds(fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * For a hub PPG decoder, whose hardware is already known to be a
+ * second-generation Pulse+: whether each sample of a hub PPG block carries both
+ * photodiodes of each enabled colour under this operational config and
+ * firmware (`PPG_BOTH_PDS`, firmware 2.2.0 or later, green, IR or red
+ * enabled). Unknown firmware, or a config too short to hold GEN_CFG_3, gives
+ * false.
+ */
+declare function verisenseHubPpgBothPds(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined): boolean;
+/**
+ * The same for a host that does not know the hardware: also false off a
+ * second-generation Pulse+ (SR68-9/10), or when the hardware is unknown.
+ */
+declare function verisensePpgBothPdsActive(opConfig: ArrayLike<number> | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined, hardware: VerisenseHardwareRevisionSource | null | undefined): boolean;
+/**
+ * Read a stored payload's header for `PPG_BOTH_PDS` (DEV-1629): true when its
+ * hub PPG blocks carry both photodiodes of each enabled colour. `header`
+ * starts at payload header byte 0 (`PAYLOAD_INDEX`) and must reach byte 29.
+ *
+ * True means all of these:
+ * - firmware 2.2.0 or later (header bytes 6..9);
+ * - a second-generation Pulse+ (bytes 15 and 16);
+ * - byte 29, a copy of GEN_CFG_3, with bit 6 set;
+ * - green, IR or red in byte 17.
+ *
+ * Earlier firmware copies the bit into byte 29 without acting on it, so its
+ * payloads never count. A header too short to hold byte 29 gives false.
+ */
+declare function decodeVerisensePpgBothPdsHeader(header: ArrayLike<number> | null | undefined): boolean;
+
 interface PPGChannelSample {
     raw: number;
     cal: number;
@@ -3270,52 +3821,213 @@ interface PPGSample {
     GREEN?: PPGChannelSample;
     BLUE?: PPGChannelSample;
     /**
-     * 2nd-generation hub PPG: 3 raw MAX86176 LED channel counts (24-bit), in the
-     * order [green, IR, red] (LED1=green, LED2=IR, LED3=red per the board's LED
-     * driver wiring). The MAX86176 is reached only via the MAX32674 algorithm hub
-     * and measures these 3 LEDs on photodiode PD1 (its PD2 copies are not
-     * forwarded).
+     * 2nd-generation hub PPG: the 3 MAX86176 counts in the order [green, IR, red].
+     * The MAX86176 is reached only via the MAX32674 algorithm hub. From firmware
+     * 2.2.0 they are the true green (photodiode PD1), IR and red (PD2), signed 24-bit.
+     * Before 2.2.0 they are raw unsigned FIFO words, and only green is what it is
+     * named: "IR" is green on PD3 and "red" is IR on PD2 with the FIFO tag in its
+     * top bits (DEV-1619, {@link VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING}).
+     *
+     * Present only when the block carries all three channels: always before
+     * firmware 2.2.0, and from 2.2.0 only when all three are enabled. Read
+     * {@link ledCounts}, which names each channel, for a block that carries fewer.
      */
     leds?: [number, number, number];
+    /**
+     * 2nd-generation hub PPG: the count of each channel the block carries, by
+     * name. From firmware 2.2.0 those are the enabled channels only, as signed
+     * 24-bit values; before it, all three raw unsigned words, with the caveat on
+     * {@link leds}. Set on every hub sample.
+     */
+    ledCounts?: VerisenseHubPpgLedCounts;
+    /**
+     * 2nd-generation hub PPG with `PPG_BOTH_PDS` (DEV-1629, firmware 2.2.0 or
+     * later): each enabled channel's second photodiode, by name, as signed
+     * 24-bit values: green on PD3, IR and red on PD1
+     * ({@link VERISENSE_HUB_PPG_PHOTODIODES}). {@link ledCounts} keeps the first,
+     * the one gain control regulates. The second is not regulated and can read
+     * full scale. Absent without the bit.
+     */
+    secondPdCounts?: VerisenseHubPpgLedCounts;
 }
 type PPGChannel = 'RED' | 'IR' | 'GREEN' | 'BLUE';
 /**
+ * The 1st-generation PPG channels, in the order a block carries them (only the
+ * enabled ones): the firmware's `setupEnabledLedChannels`, the Java driver's
+ * `SensorMAX86916`, shimmer-host-core.
+ */
+declare const VERISENSE_PPG_CHANNELS: readonly PPGChannel[];
+/**
+ * Each 1st-generation PPG channel's enable bit in GEN_CFG_1 (operational-config
+ * byte 2). The hub PPG uses the same byte for green, IR and red, and has no
+ * blue (`VERISENSE_HUB_PPG_CHANNEL_BITS`).
+ */
+declare const VERISENSE_PPG_CHANNEL_BITS: Readonly<Record<PPGChannel, number>>;
+/**
+ * The bytes of LED currents a 1st-generation PPG stream frame carries after
+ * its samples, before the CRC: the MAX86xxx's four `s32 led_current[4]`
+ * settings, little-endian (verisense-firmware `recordBuffers.c`,
+ * `streamSensorData`). Logged blocks and 2nd-generation (hub) frames have none.
+ */
+declare const VERISENSE_PPG_STREAM_LED_CURRENT_BYTES = 16;
+/**
  * Decoder for the PPG sensor (Verisense sensor id = 4).
  *
- * Calibration constants mirror C# `SensorPPG.cs`.
+ * 1st generation (MAX86916, or MAX86150 on early boards: SR63, SR64,
+ * SR68-7/8): each element is 3 bytes, most significant first, of which the low
+ * 19 bits are the count, and the calibrated value is in nA. As the firmware's
+ * own FIFO parse (`hal_max86xxx.c`), the Java driver (`SensorMAX86916`,
+ * `SensorMAX86XXX`) and shimmer-host-core read it.
  */
 declare class SensorPPG extends SensorBase {
+    /**
+     * The 1st-generation channels a block carries. Set from GEN_CFG_1 by
+     * {@link applyOperationalConfig}; {@link setChannels} overrides them.
+     */
     red: boolean;
     ir: boolean;
     green: boolean;
     blue: boolean;
+    /** 1st-generation PPG blocks refused since the decoder was created. */
+    blockErrors: number;
+    /** Why the last 1st-generation PPG block was refused, or null if none has been. */
+    lastBlockError: string | null;
     /**
-     * 2nd-gen hub mode: PPG arrives via the MAX32674 hub as a fixed block of 6 raw
-     * MAX86176 LED channels (6 x u24), independent of the RED/IR/GREEN/BLUE enable
-     * bits. Set from the connected device's hardware generation (see
-     * VerisenseClient). When false, the 1st-gen named-channel layout is used.
+     * 2nd-gen hub mode: PPG arrives via the MAX32674 hub as MAX86176 LED counts
+     * (green, IR, red; 24 bits each). Which of the three a block carries, whether
+     * it starts with a sample count, and what the values are depend on the
+     * firmware: see `hubPpg.ts`. Set from the connected device's hardware
+     * generation (see VerisenseClient). When false, the 1st-gen named-channel
+     * layout is used.
      */
     hubMode: boolean;
+    /**
+     * The firmware the device reported, or null when unknown. In hub mode it picks
+     * the block layout and the rate; unknown is taken as older than 2.2.0. Set by
+     * VerisenseClient from the production config.
+     */
+    firmwareVersion: VerisenseFirmwareVersion | null;
+    /** Hub PPG blocks the configuration could not account for, since the decoder was created. */
+    hubBlockErrors: number;
+    /** Why the last such hub PPG block failed, or null if none has. */
+    lastHubBlockError: string | null;
+    /**
+     * Called with {@link VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING} the first time
+     * a hub PPG block from firmware before 2.2.0 is decoded after
+     * {@link setFirmwareVersion}, so once per connection. VerisenseClient passes
+     * it to `onStatus`.
+     */
+    onLegacyHubColumns: ((warning: string) => void) | null;
+    /**
+     * True once a hub PPG block from firmware before 2.2.0, whose "IR" and "red"
+     * are not IR and red, has been decoded since {@link setFirmwareVersion}.
+     */
+    legacyHubColumnsSeen: boolean;
+    /** The operational config last applied, or null before the first. */
+    private opConfig;
     private readonly adcLsb;
     private readonly adcBitShift;
     adcResolutionIndex: number;
-    /** PPG_SR code → base sampling rate in Hz (op byte PPG_MODE_CONFIG2 bits 4:2). */
-    private readonly PPG_SR_HZ;
-    /** SMP_AVE code → FIFO sample-averaging factor (op byte PPG_FIFO_CONFIG bits 7:5). */
-    private readonly SMP_AVE_FACTOR;
     constructor();
     setChannels(channels: Partial<Record<PPGChannel, boolean>>): void;
     setHubMode(enabled: boolean): void;
-    setAdcResolutionIndex(i: number): void;
-    calibrateValue(uncalValue: number): number;
     /**
-     * 2nd-gen hub PPG block: N samples x (3 x u24 LED channels = green, IR, red),
-     * no count prefix (sample count derived from the block length, matching the
-     * firmware packer).
+     * Set the firmware the device reported (null when unknown). See
+     * {@link firmwareVersion}. Re-arms the legacy-columns warning, so a host is
+     * told once per connection.
+     */
+    setFirmwareVersion(fw: Partial<VerisenseFirmwareVersion> | null | undefined): void;
+    /**
+     * The channels each hub PPG sample carries, in order: the enabled ones from
+     * firmware 2.2.0, all three before it. Empty on 2.2.0 or later until an
+     * operational config enabling one has been applied.
+     */
+    get hubChannels(): VerisenseHubPpgChannel[];
+    /**
+     * True in hub mode when the applied config runs the PPG under the firmware's
+     * control on the reported firmware (DEV-1624, `PPG_FW_CONTROL`): the rate is
+     * then `PPG_SR` / `SMP_AVE` as the firmware steps it down, up to 200 Hz, and
+     * there is no algorithm output (id 8). The block layout is unchanged. Unknown
+     * firmware gives false.
+     */
+    get fwPpgControl(): boolean;
+    /**
+     * True in hub mode when each sample carries both photodiodes of each enabled
+     * channel under the applied config on the reported firmware (DEV-1629,
+     * `PPG_BOTH_PDS`): the second ones arrive in {@link PPGSample.secondPdCounts}.
+     * Unknown firmware gives false.
+     */
+    get bothPhotodiodes(): boolean;
+    setAdcResolutionIndex(i: number): void;
+    /**
+     * A 1st-generation count in nA at the ADC range in force:
+     * `count / 2^(7−range) · LSB[range] / 1000`, LSB 7.8125 pA at range 0,
+     * doubling per range (the Java driver's `SensorMAX86XXX`).
+     */
+    calibrateValue(uncalValue: number): number;
+    private hubBlockError;
+    /**
+     * Count a 1st-generation PPG block as refused, with the reason. Also used by
+     * VerisenseClient for a stream frame too short for its LED currents.
+     */
+    refuseBlock(message: string): void;
+    /**
+     * 2nd-gen hub PPG block. From firmware 2.2.0: `[count:u8]` then `count`
+     * samples of the enabled channels only (green, IR, red order), each a signed
+     * 24-bit LE value (DEV-1619). Before it: N samples x 9 bytes, no count, N
+     * from the length, decoded as unsigned words exactly as they always were,
+     * with a warning (see {@link onLegacyHubColumns}).
+     *
+     * With `PPG_BOTH_PDS` on 2.2.0 or later ({@link bothPhotodiodes}, DEV-1629)
+     * each enabled channel carries two values, its first photodiode then its
+     * second, so a sample is 6 bytes per channel.
+     *
+     * A block the configuration cannot account for is counted in
+     * {@link hubBlockErrors}: one with no channel enabled yields no samples, and
+     * one whose count does not match its length yields the whole samples it
+     * holds, up to the count.
+     *
+     * HARDWARE-VERIFY: the 2.2.0 layout and its signed values have not yet been
+     * decoded from a Pulse+ running that firmware.
      */
     private parseHubPayload;
+    private decodeHubSamples;
     parsePayload(sensorPayloadBytes: Uint8Array): PPGSample[];
+    /**
+     * 1st-generation PPG block: N samples of the enabled channels, in
+     * {@link VERISENSE_PPG_CHANNELS} order, 3 bytes each, most significant byte
+     * first, the count in the low 19 bits (the firmware stores the MAX86xxx FIFO
+     * burst as read, `recordBuffers.c`; its own parse, `hal_max86xxx.c`, the Java
+     * driver and shimmer-host-core read it so). The firmware fills 17 samples a
+     * block. The block holds no LED currents: a stream frame's are removed
+     * before it gets here (VerisenseClient).
+     *
+     * A block with data but no channel enabled, or whose length is not a whole
+     * number of samples, is refused and counted in {@link blockErrors}.
+     *
+     * Before SDK 0.5.36 the bytes were read least significant first, the LED
+     * currents were decoded as samples, and the channels were never set from
+     * the configuration, so a device gave no samples at all (DEV-1633).
+     */
+    private parseFirstGenPayload;
+    /**
+     * Take the rates, and the 1st-generation channels and ADC range, from an
+     * operational config.
+     *
+     * 1st generation: the channels are GEN_CFG_1's PPG enables
+     * ({@link VERISENSE_PPG_CHANNEL_BITS}) and the ADC range is PPG_MODE_CONFIG2
+     * bits 6:5 (operational-config byte 60), as the Java driver reads them. Until
+     * SDK 0.5.36 both were left to {@link setChannels} and
+     * {@link setAdcResolutionIndex}, which nothing called (DEV-1633).
+     *
+     * In hub mode the enables decide which channels a block carries from firmware
+     * 2.2.0, so the config is kept for that. The sample rate drives per-sample
+     * timestamp spacing: without it samplingRateHz stays at the 50 Hz default and
+     * any other configured rate makes consecutive blocks overlap on the time axis
+     * (the same "zigzag" fixed for GSR/IMU).
+     */
     applyOperationalConfig(op: Uint8Array): void;
+    private updateSamplingRate;
 }
 
 /** Per-channel raw ambient-light counts (24-bit) plus the derived illuminance
@@ -3369,6 +4081,14 @@ declare class SensorVD6283 extends SensorBase {
 }
 
 /**
+ * The MAX32674C WearableSuite reports heart rate in tenths of a bpm and SpO2 in
+ * tenths of a percent, and the firmware forwards both unchanged
+ * (`hal_algoHubStream.c` `appendAlgoSample`). The NeuroLynQ node divides by
+ * the same factor (`nlq_hr.c`), and the firmware's hub parser notes SpO2 as
+ * "already x10" (`sensorhub_api.c` `whrm_wspo2_suite_data_rx_mode1`).
+ */
+declare const MAX32674_TENTHS_PER_UNIT = 10;
+/**
  * One algorithm-hub sample: accel + WHRM algorithm output. The raw MAX86176 PPG
  * is no longer carried here - it streams separately under the PPG sensor id (4),
  * see SensorPPG hub mode.
@@ -3377,11 +4097,17 @@ interface MAX32674Sample {
     accel: {
         raw: [number, number, number];
     };
-    /** Heart rate (bpm) and confidence (0-100). */
+    /** Heart rate in bpm, to a tenth (0 until the algorithm has an estimate). */
     hr: number;
+    /** Heart rate as the hub reports it, in tenths of a bpm. */
+    hrRaw: number;
+    /** Heart-rate confidence (0-100). */
     hrConfidence: number;
-    /** SpO2 (%) and confidence; 0 until SpO2 mode is enabled. */
+    /** SpO2 in %, to a tenth; 0 until SpO2 mode is enabled. */
     spo2: number;
+    /** SpO2 as the hub reports it, in tenths of a percent. */
+    spo2Raw: number;
+    /** SpO2 confidence (0-100). */
     spo2Confidence: number;
     activityClass: number;
     scdContactState: number;
@@ -3392,6 +4118,10 @@ interface MAX32674Sample {
  * Data block payload = [sampleCount:1] then sampleCount x 14 bytes:
  *   accel x,y,z : 3 x i16 (6) | hr u16 (2) | hr_conf u8 (1) |
  *   spo2 u16 (2) | spo2_conf u8 (1) | activity u8 (1) | scd_contact u8 (1)
+ *
+ * `hr` and `spo2` are in tenths on the wire (see {@link MAX32674_TENTHS_PER_UNIT});
+ * the sample carries them in bpm and %, with the wire values in `hrRaw` and
+ * `spo2Raw`.
  *
  * Raw PPG is reported separately under the PPG sensor id (4).
  */
@@ -4415,6 +5145,26 @@ declare const SHIMMER3R_DEFAULTS: Readonly<{
      * see {@link WebBluetoothTransportOptions.rxFlowCharUUID}.
      */
     readonly CHAR_RX_FLOW_UUID: "65333333-a115-11e2-9e9a-0800200ca103";
+    /**
+     * The most bytes the host puts in one BLE write to the Shimmer3R: longer
+     * commands go as pieces of this many bytes, which the firmware reads as one
+     * stream, as it reads Bluetooth Classic
+     * ({@link WebBluetoothTransportOptions.maxWriteBytes}).
+     *
+     * The IF820's module firmware v1.4.16.16, which every shipped Shimmer3R
+     * runs, never answers a single write of 64 bytes or more (DEV-1645). The
+     * command goes unACKed and that connection stops answering; from Chrome the
+     * link drops. A new connection recovers, with no power cycle. Measured on
+     * 1 Dec 2026 with a 132-byte SET_INFOMEM on units F3F8 and 5307: one write,
+     * and pieces of 128, 100 or 64 bytes, failed every time, and pieces of
+     * 20 to 63 bytes were ACKed every time. The same holds on the acknowledged
+     * data characteristic (`…ca101`, write with response). v1.4.18.18 test
+     * builds took every size.
+     *
+     * 20 is what one write carries at the smallest MTU (23), so every link
+     * takes it. Commands are short: the longest, 132 bytes, costs seven writes.
+     */
+    readonly BLE_MAX_WRITE_BYTES: 20;
 }>;
 /**
  * Timestamp field descriptors keyed by width.
@@ -4958,8 +5708,14 @@ declare const CONVERSION_MODE_LABELS: readonly ["Continuous Conversion Mode", "S
 declare const DATA_RATE_LABELS: readonly ["125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz"];
 /** REG2 voltage reference (ExGConfigBytesDetails.java:142-143). */
 declare const VOLTAGE_REFERENCE_LABELS: readonly ["2.42 V", "4.033 V"];
-/** REG2 test-signal frequency (ExGConfigBytesDetails.java:154-155). */
-declare const TEST_SIGNAL_FREQUENCY_LABELS: readonly ["DC", "1 kHz Square Wave"];
+/**
+ * REG2 test-signal frequency (CONFIG2 bit 0, TEST_FREQ). Setting 1 is a 1 Hz
+ * square wave, of amplitude ±(VREFP − VREFN)/2400 from INT_TEST: TI ADS1292R
+ * datasheet SBAS502C, section 8.6.1.3, Table 19. The Java driver's label said
+ * "1 kHz Square Wave" (ExGConfigBytesDetails.java:154-155), as the SDK's did
+ * until 0.5.42; DEV-1654 corrects both.
+ */
+declare const TEST_SIGNAL_FREQUENCY_LABELS: readonly ["DC", "1 Hz Square Wave"];
 /** REG3 lead-off comparator threshold 0-7 (SensorEXG.java:136). */
 declare const COMPARATOR_THRESHOLD_LABELS: readonly ["Pos:95%-Neg:5%", "Pos:92.5%-Neg:7.5%", "Pos:90%-Neg:10%", "Pos:87.5%-Neg:12.5%", "Pos:85%-Neg:15%", "Pos:80%-Neg:20%", "Pos:75%-Neg:25%", "Pos:70%-Neg:30%"];
 /** REG3 lead-off current 0-3 (SensorEXG.java:134). */
@@ -5006,6 +5762,20 @@ declare const REFERENCE_ELECTRODE_OPTIONS: ReadonlyArray<{
     value: number;
     label: string;
 }>;
+/** How the chips are configured, as far as the reference electrodes offered depend on it. */
+type ExgReferenceMode = 'ecg' | 'emg' | 'test-signal' | 'respiration' | 'three-unipolar' | 'custom';
+/**
+ * The reference electrodes the Java driver offers in each mode
+ * (`ShimmerObject.checkWhichExgRefElectrodeValuesToUse`, `ShimmerObject.java:8502-8542`),
+ * verbatim from `SensorEXG.java:119-130`. {@link REFERENCE_ELECTRODE_OPTIONS},
+ * the "All" list, is the custom mode's. Test signal's one option is value 0,
+ * labelled "Test Signal" there rather than "Fixed Potential". shimmer-host-core
+ * has the same six lists (`exg.rs`, `REFERENCE_ELECTRODE`).
+ */
+declare const REFERENCE_ELECTRODE_OPTIONS_BY_MODE: Readonly<Record<ExgReferenceMode, ReadonlyArray<{
+    value: number;
+    label: string;
+}>>>;
 /** Every ADS1292R register field, keyed by a stable name. */
 declare const FIELDS: {
     readonly conversionMode: {
@@ -5392,7 +6162,8 @@ declare function encodeExgRegisters(settings: DecodedExgRegisters): Uint8Array;
  *                 RLD-input bits on CHIP1 only (:2483-2489).
  *       · Lead-off detection — setEXGLeadOffCurrentMode(mode) flips comparators /
  *                 RLD sense / per-lead detect bits across BOTH chips
- *                 (:2495-2575); Off=0 / DC=1 ported (AC=2 descoped, GUI omits it).
+ *                 (:2495-2575); Off=0 / DC=1 ported, three-unipolar branch
+ *                 included (AC=2 descoped, GUI omits it).
  *       · Lead-off current — setEXGLeadOffDetectionCurrent(v) REG3 both chips
  *                 (:2600-2604).
  *       · Lead-off comparator threshold — setEXGLeadOffComparatorTreshold(v) REG3
@@ -5481,6 +6252,20 @@ declare const RESPIRATION_FREQUENCY_OPTIONS: readonly ExgKnobOption[];
  * there are 8 (values 0-7). Verbatim from SensorEXG.java:143-146.
  */
 declare function respirationPhaseOptions(freq: number): ExgKnobOption[];
+/**
+ * The reference electrodes offered for how the chips are configured, as the
+ * Java driver offers them (`ShimmerObject.checkWhichExgRefElectrodeValuesToUse`,
+ * DEV-1635): ECG Inverse Wilson CT or fixed potential, EMG fixed potential or
+ * the inverse of channel 1, test signal and respiration one option each, three
+ * unipolar inputs fixed potential or the inverse of channels 1 and 2, and every
+ * other configuration the "All" list. Until 0.5.33 the "All" list was offered
+ * whatever the mode. A value the mode does not offer is refused by
+ * {@link updateExgSetting}, as shimmer-host-core refuses it.
+ *
+ * @param enabledSensors the configuration's sensor bitmap, when the host has
+ *   it, for the driver's resolution gate; see {@link detectExgReferenceMode}.
+ */
+declare function exgReferenceElectrodeOptions(banks: ExgBanks, enabledSensors?: number): ExgKnobOption[];
 interface KnobSpec {
     /** Desktop GUI label (SensorEXG.GuiLabelConfig). */
     label: string;
@@ -5554,9 +6339,10 @@ declare function readExgKnobs(banks: ExgBanks): Record<ExgKnobField, number>;
  * ADS1292R (EXG) preset detection and resolution derivation.
  *
  * Pure port of the Java oracle:
- *   - preset register arrays : SensorEXG.setDefault... / setEXG... (the commented
- *     reference byte arrays in SensorEXG.java:1782-1783 ECG, 1813-1814 EMG,
- *     1845-1846 test, 1872-1873 respiration, 1921-1922 custom)
+ *   - preset register arrays : what the driver writes when an ExG sensor is
+ *     enabled on a Shimmer3 or Shimmer3R — ShimmerObject's own preset setters
+ *     (setDefaultECGConfiguration and the rest), NOT the commented-out byte
+ *     arrays above SensorEXG's setters. See {@link EXG_PRESET_ARRAYS}.
  *   - preset detection       : SensorEXG.isEXGUsingDefault*
  *     (SensorEXG.java:2680-2763), invoked in the order
  *     Respiration → ECG → EMG → TestSignal → Custom
@@ -5565,38 +6351,65 @@ declare function readExgKnobs(banks: ExgBanks): Record<ExgKnobField, number>;
  *     (ShimmerObject.java:7255-7279), using the ConfigByteLayoutShimmer3
  *     sensor-bitmap masks (ConfigByteLayoutShimmer3.java:300-303).
  */
+
 /** A recognised EXG preset, or 'custom' / 'off'. */
 type ExgPreset = 'ecg' | 'emg' | 'test-signal' | 'respiration' | 'custom' | 'off';
 /** EXG resolution derived from the sensor bitmap. */
 type ExgResolution = '16bit' | '24bit';
 /**
- * Canonical per-chip register arrays for each preset, verbatim from the Java
- * oracle's reference byte arrays (SensorEXG.java, decimal values). The register
+ * Canonical per-chip register arrays for each preset: the bytes the Java driver
+ * writes when the preset's sensor is enabled, as decimal values. The register
  * bytes are identical for the 16-bit and 24-bit variants of a preset — only the
  * sensor bitmap differs (see {@link exgResolutionFromSensors}).
+ *
+ * WHERE THEY COME FROM. Enabling a sensor runs
+ * `ShimmerDevice.setSensorEnabledStateCommon` → `setDefaultConfigForSensor`,
+ * which `ShimmerObject` overrides (ShimmerObject.java:6250, Shimmer-Java-Android-API
+ * master a29481fe) and never hands an ExG sensor on to `SensorEXG`. ShimmerObject
+ * has its own copy of each preset setter, and each one sets all four channel gains
+ * at once with `setExGGainSetting(int)` (:7946):
+ *   - ECG, respiration, custom: GAIN_4 (:7415, :7516, :7570)
+ *   - EMG: GAIN_12 (:7449) — chip 2's powered-down channels included
+ *   - test signal: GAIN_1 (:7483)
+ * ShimmerObject's custom setter also leaves the CH1 input selection commented out
+ * (:7572), so CH1 stays at normal input and only CH2 is RLDIN-to-negative.
+ *
+ * The `//`-commented byte arrays above SensorEXG's setters (SensorEXG.java:1782,
+ * 1813, 1845, 1872, 1921) are NOT what the driver writes: they carry gain 6 for
+ * the test signal and custom presets, gain 6 on EMG's chip 2, and an
+ * RLDIN-to-negative CH2 on respiration's chip 2. This SDK copied them until
+ * DEV-1607.
+ *
+ * Each array is the driver's output for a board whose chip clocks are separate
+ * (a Shimmer3 on an SR47-3 ExG board) at a sampling rate in the 500 SPS bucket,
+ * such as 256 Hz: byte0's data-rate bits are 2 and chip 1's oscillator-clock bit
+ * is clear. `applyExgPreset` (apply.ts) rewrites both from the real sampling rate and
+ * board, as the driver's `setDefaultExgCommon` does (:7602). The driver's output
+ * at every sampling rate, on six boards, is pinned in
+ * tests/fixtures/java_exg_presets.txt.
  */
 declare const EXG_PRESET_ARRAYS: Readonly<{
-    /** SensorEXG.java:1782-1783 */
+    /** ShimmerObject.setDefaultECGConfiguration (:7401): gain 4, chip 2 CH2 RLDIN-to-negative. */
     readonly ecg: {
         readonly exg1: readonly number[];
         readonly exg2: readonly number[];
     };
-    /** SensorEXG.java:1813-1814 */
+    /** ShimmerObject.setDefaultEMGConfiguration (:7435): gain 12, chip 2 powered down and shorted. */
     readonly emg: {
         readonly exg1: readonly number[];
         readonly exg2: readonly number[];
     };
-    /** SensorEXG.java:1845 */
+    /** ShimmerObject.setEXGTestSignal (:7471): gain 1, 1 Hz square-wave test signal on all four channels. */
     readonly 'test-signal': {
         readonly exg1: readonly number[];
         readonly exg2: readonly number[];
     };
-    /** SensorEXG.java:1872-1873 */
+    /** ShimmerObject.setDefaultRespirationConfiguration (:7502): gain 4, chip 2 modulation + demodulation on. */
     readonly respiration: {
         readonly exg1: readonly number[];
         readonly exg2: readonly number[];
     };
-    /** SensorEXG.java:1921-1922 */
+    /** ShimmerObject.setEXGCustom (:7555): gain 4, CH2 RLDIN-to-negative on both chips, test signal on. */
     readonly custom: {
         readonly exg1: readonly number[];
         readonly exg2: readonly number[];
@@ -5653,8 +6466,274 @@ declare function exgResolutionFromSensors(enabledSensors: number): ExgResolution
  * @throws RangeError when either bank is not exactly 10 bytes.
  */
 declare function detectExgPreset(exg1: Uint8Array, exg2: Uint8Array, enabledSensors?: number): ExgPreset;
+/**
+ * The mode that decides which reference electrodes the Java driver offers
+ * (`ShimmerObject.checkWhichExgRefElectrodeValuesToUse`, `ShimmerObject.java:8502-8542`,
+ * DEV-1635): respiration, ECG, EMG, test signal, three unipolar inputs, else
+ * custom, in that order. It is {@link detectExgPreset} with the driver's
+ * three-unipolar check added (`isEXGUsingDefaultThreeUnipolarConfiguration`,
+ * `ShimmerObject.java:8329-8339`: both chips at one resolution, inputs RLDIN to
+ * the negative input on chip 1's channels and chip 2's channel 2, chip 2's
+ * channel 1 shorted). Banks with nothing enabled are custom, as in
+ * shimmer-host-core (`exg_mode`).
+ *
+ * @param enabledSensors as for {@link detectExgPreset}: without it the
+ *   resolution gate is relaxed and the registers alone decide.
+ */
+declare function detectExgReferenceMode(exg1: Uint8Array, exg2: Uint8Array, enabledSensors?: number): ExgReferenceMode;
 /** Human-readable label for a detected preset (for read-only display). */
 declare function exgPresetLabel(preset: ExgPreset): string;
+
+/**
+ * What a Shimmer says about itself when asked: which Bluetooth module it
+ * carries, and which board it is.
+ *
+ * The VALUES are the same whichever way a host reaches the sensor: one set of
+ * SR codes, one set of module version strings, arriving over BLE, classic
+ * Bluetooth and the dock alike. That is why the tables and the formatting live
+ * here rather than inside a client.
+ *
+ * Two clients read them today — `Shimmer3RClient` and `WiredShimmerClient`.
+ * `Shimmer3Client`, the classic-Bluetooth-only client, does not: it has no
+ * identity reads of its own yet. Nothing here is Shimmer3R-specific, so it is
+ * a matter of adding the two reads rather than of extending this module.
+ */
+/** Shimmer platform, from the hardware id the sensor reports. */
+declare const SHIMMER_PLATFORM_NAMES: Readonly<Record<number, string>>;
+/**
+ * SR code → board name, from the Java driver's `mMapOfShimmerHardware`
+ * (`ShimmerVerDetails.java:136-169`), whose codes match the firmware's own
+ * `SR_BOARD_CODES` enum (`Boards/shimmer_boards.h:26-43`) exactly.
+ *
+ * These are NOT Shimmer3-only. A Shimmer3R reports the same codes for the
+ * same sensor configurations — the firmware tests for them without regard to
+ * platform, and in one place explicitly pairs `HW_ID_SHIMMER3R` with
+ * `EXP_BRD_EXG_UNIFIED` (`Boards/shimmer_boards.c:136-137`).
+ *
+ * Codes 56-59 and 61-68 (ShimmerGQ, Shimmer4, ECGmd and the Verisense family)
+ * are in the Java map but omitted here: they are other product lines, this SDK
+ * addresses them through their own clients, and a Shimmer3-family sensor
+ * reporting one of them would be a fault worth showing raw rather than naming.
+ */
+declare const SHIMMER_SR_BOARD_NAMES: Readonly<Record<number, string>>;
+/** The three bytes at the start of the daughter-card id page. */
+interface ShimmerSrBoard {
+    boardId: number;
+    boardRev: number;
+    specialRev: number;
+}
+/**
+ * `SR48-3-0` — the form Shimmer's own product documentation and labels use.
+ *
+ * The Java driver's `getBoardVerString()` (`ExpansionBoardDetails.java:100-102`)
+ * joins the same three numbers with dots instead. Hyphens are used here
+ * because that is what is printed on the boards.
+ */
+declare function formatShimmerSrCode(board: ShimmerSrBoard): string;
+/**
+ * True when the daughter-card id page holds a real board rather than one of
+ * the two "nothing here" patterns — all zeroes (never written) or all 0xFF
+ * (erased). Port of `isExpansionBoardValid()`
+ * (`ExpansionBoardDetails.java:104-111`).
+ */
+declare function isShimmerSrBoardValid(board: ShimmerSrBoard | null | undefined): board is ShimmerSrBoard;
+/**
+ * True when `board` is `SR<boardId>` at revision `rev`-`specialRev` or later:
+ * the rev is compared first, and the special rev only breaks a tie. Port of
+ * the firmware's `ShimBrd_isBoardSrNumberGte()`
+ * (`Boards/shimmer_boards.c:325-335`).
+ *
+ * A board with a different id is never "at least" anything, whatever its
+ * revision — revision numbers are per board id and mean nothing across them.
+ * Nor is an unprogrammed page: the firmware refuses an id of 0x00 or 0xFF
+ * before comparing, because all-0xFF would pass every `>=`.
+ */
+declare function isShimmerSrBoardAtLeast(board: ShimmerSrBoard | null | undefined, boardId: number, rev: number, specialRev: number): boolean;
+/**
+ * The daughter-card identity page: page 0 of the board's CAT24C16 EEPROM,
+ * absolute bytes 0-15. Only its first three bytes mean anything to a
+ * Shimmer3 or Shimmer3R (`Boards/shimmer_boards.c`, which reads
+ * `exp_brd_id`, `exp_brd_major` and `exp_brd_minor` and nothing past them).
+ */
+declare const SHIMMER_SR_ID_PAGE_SIZE = 16;
+/**
+ * The SR codes a Shimmer3R is built on: the five fourth-generation boards in
+ * the "Shimmer3R revision quick reference" of log-and-stream-common's
+ * `docs/SHIMMER3_BOARD_REVISIONS.md`. A Shimmer3R has no separate expansion
+ * board, so its page names the main board itself.
+ */
+declare const SHIMMER3R_SR_BOARD_IDS: readonly number[];
+/**
+ * The SR codes a Shimmer3 can carry: every board in
+ * {@link SHIMMER_SR_BOARD_NAMES} that is fitted to a sensor. The docks
+ * (SR41 Base15U, SR42 Base6U) and the Span (SR9) are left out: they are
+ * products of their own, and a sensor that claimed to be one would be
+ * misprogrammed.
+ */
+declare const SHIMMER3_SR_BOARD_IDS: readonly number[];
+/** One entry of the list a host offers when it programs an SR number. */
+interface ShimmerSrBoardChoice {
+    boardId: number;
+    /** `'ECG/EMG/Resp'`. */
+    name: string;
+    /** `'ECG/EMG/Resp (SR47)'`, the form Consensys's own list uses. */
+    label: string;
+}
+/**
+ * `'ECG/EMG/Resp (SR47)'` for a named code, `'SR232'` for one this SDK has no
+ * name for. The form is Consensys's (`PnlExpBrdIdSelection.createListOfExpBrds`).
+ */
+declare function formatShimmerSrBoardName(boardId: number): string;
+/**
+ * The boards a host should offer when it programs a sensor's SR number, in SR
+ * order, each with its friendly name.
+ *
+ * `hardwareVersion` 10 (Shimmer3R) gives {@link SHIMMER3R_SR_BOARD_IDS};
+ * anything else, a Shimmer3 or a sensor that has not said, gives
+ * {@link SHIMMER3_SR_BOARD_IDS}, which contains the Shimmer3R's five.
+ *
+ * GSR+ and Bridge Amplifier+ each appear twice on a Shimmer3, as the
+ * separate-board and the unified-board code. The label's SR number is what
+ * tells them apart.
+ */
+declare function listShimmerSrBoards(hardwareVersion?: number | null): ShimmerSrBoardChoice[];
+/**
+ * Check that `board` can be written as an SR identity, and throw if not.
+ *
+ * - `boardId` is an integer 1..254. 0x00 and 0xFF are the two "nothing here"
+ *   patterns ({@link isShimmerSrBoardValid}), so writing either would leave
+ *   the sensor with no board at all; the firmware treats both as unset
+ *   (`ShimBrd_isDaughterCardIdSet`).
+ * - `boardRev` and `specialRev` are integers 0..255, one byte each.
+ *
+ * A code outside the SR table is accepted: a board newer than this SDK has to
+ * be programmable. It is the host's job to warn about one.
+ */
+declare function assertShimmerSrBoardWritable(board: ShimmerSrBoard): void;
+/**
+ * The 16-byte identity page that programs `board`:
+ * `[boardId, boardRev, specialRev, 0xFF × 13]`.
+ *
+ * Port of the Java driver's `ExpansionBoardDetails.generateExpBrdIdArray`,
+ * which is what Consensys writes: the whole page, so bytes left over from an
+ * earlier programming do not survive. Bytes 3-4 are reserved and 5-10 carry a
+ * MAC on a ShimmerGQ 802.15.4 board only, so a Shimmer3 or Shimmer3R leaves
+ * them erased.
+ *
+ * Throws as {@link assertShimmerSrBoardWritable} does.
+ */
+declare function buildShimmerSrIdPage(board: ShimmerSrBoard): Uint8Array;
+/** True when `a` and `b` name the same board, revision and special revision. */
+declare function isSameShimmerSrBoard(a: ShimmerSrBoard | null | undefined, b: ShimmerSrBoard | null | undefined): boolean;
+/** A sensor's board identity, ready to render. */
+interface ShimmerHardwareDescription {
+    /** `'Shimmer3'` / `'Shimmer3R'`, or null when the hardware id is unknown. */
+    platform: string | null;
+    /** `'GSR+'`, or null when the SR code is not in {@link SHIMMER_SR_BOARD_NAMES}. */
+    boardName: string | null;
+    /** `'SR48-3-0'`, or null when no valid board was read. */
+    srCode: string | null;
+    /**
+     * Everything known, as one line: `'Shimmer3R GSR+ (SR48-3-0)'`. Degrades a
+     * piece at a time — an unnamed SR code gives `'Shimmer3R (SR52-1-0)'`, no
+     * board at all gives `'Shimmer3R'`, a hardware id outside
+     * {@link SHIMMER_PLATFORM_NAMES} gives `'hardware id 7 GSR+ (SR48-3-0)'`, a
+     * board with no platform gives `'GSR+ (SR48-3-0)'`, and nothing known at all
+     * gives `'unknown hardware'`.
+     */
+    label: string;
+}
+/**
+ * Describe a sensor's hardware for display: platform, board name and SR code.
+ *
+ * Every part is optional because every part can be missing in practice — an
+ * older firmware that does not answer the hardware-version command, a board
+ * whose id page was never written, an SR code newer than this table.
+ */
+declare function describeShimmerHardware(hardwareVersion: number | null | undefined, board?: ShimmerSrBoard | null): ShimmerHardwareDescription;
+/** Which module answered the version query. */
+type BluetoothModuleFamily = 'rn41' | 'rn42' | 'rn4678' | 'cyw20820' | 'unknown';
+/**
+ * One row of the known-module table: the substring to look for, and what to
+ * call the module when it is found.
+ */
+interface BluetoothModuleVersionEntry {
+    /** Substring searched for in the module's own reply. */
+    match: string;
+    family: BluetoothModuleFamily;
+    model: string;
+    version: string;
+}
+/**
+ * The Bluetooth module replies the Shimmer3 firmware is known to capture,
+ * ported from the Java driver's `BT_MODULE_VERSION` enum
+ * (`BluetoothModuleVersionDetails.java:15-39`) — its middle column is the
+ * substring, its third column the user-facing name.
+ *
+ * Two of the Java names disagree with the reply they are matched against and
+ * are corrected here, because a host that shows a version the module did not
+ * report is worse than one that shows none:
+ *
+ * - `RN4678 V1.13.5` was labelled `v1.15.5`
+ * - `RN4678 V1.22` was labelled `v1.23`, the same as the entry below it
+ *
+ * HARDWARE-VERIFY: transcribed from the Java table, not from modules of each
+ * revision. The substrings are what matter and they come from the modules'
+ * own datasheet-documented replies, but only RN4678 v1.23 and the CYW20820
+ * have been seen by this SDK.
+ */
+declare const BLUETOOTH_MODULE_VERSIONS: readonly BluetoothModuleVersionEntry[];
+/** Extra fields the CYW20820 reports alongside its application version. */
+interface Cyw20820VersionDetails {
+    /** Stack build, as the firmware prints it: `0x00000000`. */
+    stack: string;
+    /** EZ-Serial protocol version: `0x0000`. */
+    protocol: string;
+    /** Module hardware revision: `0x00`. */
+    hardware: string;
+}
+/** A parsed answer to the Bluetooth-module version query. */
+interface BluetoothModuleVersion {
+    /** Exactly what the sensor reported, control characters and all. */
+    raw: string;
+    family: BluetoothModuleFamily;
+    /** `'RN4678'` / `'CYW20820'`, or null when the reply is not recognised. */
+    model: string | null;
+    /** `'1.23'` / `'1.4.18.18'`, or null when the reply is not recognised. */
+    version: string | null;
+    /**
+     * What to show a user. A recognised module gives `'RN4678 v1.23'`; an
+     * unrecognised non-empty reply gives the reply itself, trimmed, because it
+     * is more informative than "unknown"; an empty reply gives
+     * `'not reported'`.
+     */
+    label: string;
+    /** Present only for the CYW20820. */
+    details?: Cyw20820VersionDetails;
+}
+/**
+ * Parse the reply to `GET_BT_VERSION_STR_COMMAND` (0xA1).
+ *
+ * The reply is whatever the Bluetooth module said when the firmware asked it,
+ * passed through unaltered apart from the RN4678's trailing `CMD>` prompt,
+ * which the firmware strips (`Comms/shimmer_bt_uart.c:442-458`). So there is
+ * no single grammar: an RN module answers with a Roving Networks / Microchip
+ * banner, and a Shimmer3R answers with a line the Shimmer firmware composes
+ * itself from the CYW20820's binary version record.
+ *
+ * Never throws, and the signature says so: `null` and `undefined` are accepted
+ * because this parses a payload read off a device, and the SDK is consumed from
+ * plain JavaScript as well as TypeScript. A caller should not need a cast to
+ * hand it whatever a read actually produced.
+ *
+ * An unrecognised reply is returned with `family: 'unknown'` and
+ * the raw text as its label — the Java equivalent has a bug here that returns
+ * an empty name instead (its `NOT_READ` row carries an empty comparison
+ * string, which `String.contains` matches against every input, so an
+ * unrecognised module is reported as "not read"). What the module actually
+ * said is the most useful thing a host can show.
+ */
+declare function parseBluetoothModuleVersion(raw: string | Uint8Array | null | undefined): BluetoothModuleVersion;
 
 /**
  * ADS1292R (EXG) preset APPLICATION — turn a chosen preset + resolution into the
@@ -5667,11 +6746,16 @@ declare function exgPresetLabel(preset: ExgPreset): string;
  * desktop performs when a preset tile is clicked.
  *
  * Java oracle:
- *   - preset setters        : SensorEXG.setDefaultECGConfiguration (:1781),
- *     setDefaultEMGConfiguration (:1812), setEXGTestSignal (:1844),
- *     setDefaultRespirationConfiguration (:1871). Each calls clearExgConfig()
- *     then setExgChannelBitsPerMode(sensorId) then a series of named field
- *     writes then setDefaultExgCommon(samplingRate).
+ *   - preset setters        : ShimmerObject's own copies, which are what runs
+ *     when a Shimmer3 or Shimmer3R sensor is enabled (ShimmerObject overrides
+ *     setDefaultConfigForSensor, ShimmerObject.java:6250 at master a29481fe):
+ *     setDefaultECGConfiguration (:7401), setDefaultEMGConfiguration (:7435),
+ *     setEXGTestSignal (:7471), setDefaultRespirationConfiguration (:7502).
+ *     Each calls clearExgConfig(), then setExgChannelBitsPerMode(sensorId), then
+ *     setExGGainSetting(gain) for all four channels (:7946), then a series of
+ *     named field writes, then setDefaultExgCommon(samplingRate) (:7602).
+ *     SensorEXG's setters of the same names set no gain for the test signal or
+ *     custom presets, and are not reached on these devices.
  *   - resolution↔bitmap     : SensorEXG.setExgChannelBitsPerMode (:2150-2183) +
  *     updateEnabledSensorsFromExgResolution (:2108-2148). Resolution is NOT a
  *     register field — it lives only in the sensor bitmap.
@@ -5680,7 +6764,7 @@ declare function exgPresetLabel(preset: ExgPreset): string;
  *     chips (setEXGRateSetting, :2468-2471) from the device sampling rate.
  *   - oscillator clock      : setDefaultExgCommon sets CHIP1 REG2 oscillator-
  *     clock-connection ON when the chip clocks are joined
- *     (ShimmerVerObject.isSupportedExgChipClocksJoined, :712-723).
+ *     (ShimmerVerObject.isSupportedExgChipClocksJoined, :717-728).
  *   - conflict clearing     : ShimmerDevice.sensorMapConflictCheckandCorrect
  *     (:2497-2512) disables every sensor in a sensor's conflict list; EXG's
  *     conflict list is SensorEXG.sDRefEcg etc. (:332-344).
@@ -5721,12 +6805,11 @@ declare function exgConflictingSensors(enabledSensors: number): Array<{
 /**
  * Map a device sampling rate (Hz) to the ADS1292R REG1 data-rate setting (0-6).
  * Byte-for-byte port of SensorEXG.setExGRateFromFreq (SensorEXG.java:2784-2806),
- * including the >8 kHz → 500 Hz fallback. NB the thresholds are `<=` here,
- * distinct from the Shimmer3R live-BT oversampling helper
- * `getOversamplingRatioADS1292R` (calibration.ts:89) which uses strict `<` and
- * so differs at the exact boundary rates — that helper is the live-BT streaming
- * path and is deliberately NOT used for the docked InfoMem write, which mirrors
- * the desktop config-generation path (this function).
+ * including the >8 kHz → 500 Hz fallback. Both the docked InfoMem write and,
+ * since 0.5.42, the live ExG register write (`Shimmer3RClient.writeExgConfig`)
+ * use it (DEV-1654). The older `getOversamplingRatioADS1292R` (shimmer3r
+ * calibration.ts) is not the driver's rule: it uses strict `<` and keeps 8 kHz
+ * above 8 kHz.
  */
 declare function exgRateSettingFromFreq(freq: number): number;
 /** Inputs {@link applyExgPreset} needs from the current device configuration. */
@@ -5745,7 +6828,17 @@ interface ExgApplyInput {
     samplingRateHz: number;
     /** HW_ID (3 = Shimmer3, 10 = Shimmer3R). Drives the joined-clock bit. */
     hardwareVersion?: number;
+    /**
+     * The expansion board's SR identity (`SR47-4-0` is boardId 47, boardRev 4),
+     * when the host knows it. With it, chip 1's oscillator-clock bit follows the
+     * Java rule exactly. Without it, a classic Shimmer3 keeps the bit its banks
+     * already hold, because whether its chips share a clock depends on the board
+     * revision (SR47-3 and earlier do not).
+     */
+    expansionBoard?: ExgApplyBoard | null;
 }
+/** The part of a board's SR identity {@link applyExgPreset} reads. */
+type ExgApplyBoard = Pick<ShimmerSrBoard, 'boardId' | 'boardRev'>;
 /** The banks + bitmap {@link applyExgPreset} produces, ready to fold into a config. */
 interface ExgApplyResult {
     /** New EXG1 register bank (10 bytes). */
@@ -5787,12 +6880,14 @@ declare function clearExgResolutionFlags(enabledSensors: number): number;
  *     only, every other preset is both chips (setExgChannelBitsPerMode,
  *     :2162-2182). Respiration is NOT forced to 24-bit: it honours the chosen
  *     resolution on both chips, exactly like ECG.
- *  5. Takes the preset register arrays (identical for 16- and 24-bit — the
- *     resolution lives only in the bitmap, see step 4).
+ *  5. Takes the preset register arrays, {@link EXG_PRESET_ARRAYS} (identical for
+ *     16- and 24-bit — the resolution lives only in the bitmap, see step 4).
  *  6. Rewrites REG1 data-rate on both chips from {@link ExgApplyInput.samplingRateHz}
- *     (setDefaultExgCommon → setExGRateFromFreq, :2003 / :2784).
- *  7. Sets the CHIP1 oscillator-clock-connection bit when the hardware joins the
- *     chip clocks (:2000-2002); otherwise preserves the device's existing bit.
+ *     (setDefaultExgCommon → setExGRateFromFreq, ShimmerObject.java:7606 / :8374).
+ *  7. Sets the CHIP1 oscillator-clock-connection bit when the chip clocks are
+ *     joined and clears it when they are not (:7603-7605). When that cannot be
+ *     told — a classic Shimmer3 without {@link ExgApplyInput.expansionBoard} — it
+ *     keeps the device's existing bit.
  *  8. Re-applies the mandatory must-be bits.
  *
  * @throws RangeError when either input bank is not exactly 10 bytes.
@@ -5962,7 +7057,9 @@ declare function calibrateExgSample(sample: number, bank: Uint8Array | null, cha
  */
 interface ExgCalibrationSummary {
     vrefVolts: number;
+    /** The channel's gain; -1 for the undefined setting 7, as the Java driver reads it. */
     gainCh1: number;
+    /** The channel's gain; -1 for the undefined setting 7, as the Java driver reads it. */
     gainCh2: number;
 }
 /** Summarise one chip's bank; the chip defaults when `bank` is `null`. */
@@ -6106,7 +7203,7 @@ declare function buildStreamSchema(channelIds: ArrayLike<number>, timestampFmt: 
  * | Anchor | When | Accuracy |
  * |---|---|---|
  * | `rwc-aligned` | Shimmer3R | exact, to the tick |
- * | `rwc-estimated` | Shimmer3 | ± half the round trip |
+ * | `rwc-estimated` | Shimmer3 | ± half the round trip, plus the fastest packet's own delay (always later) |
  * | `host` | no real-world clock set, or firmware without the command | ± half the round trip, and wrong by however wrong the sensor's clock is |
  *
  * The first is available because on a Shimmer3R the stream's timestamp **is**
@@ -6127,11 +7224,36 @@ declare function buildStreamSchema(channelIds: ArrayLike<number>, timestampFmt: 
  * is what `rwc-estimated` does and why it carries the round trip as its
  * uncertainty.
  *
- * `host` is the Consensys method: the host's own clock at the first packet,
- * carried forward by the device's counter
- * (`SystemTimestampPlot.java:19-42`). It is the fallback rather than the
+ * That estimate needs a sample whose sampling time the host knows, and the
+ * nearest it has is a packet's arrival. Every packet arrives later than it was
+ * sampled, never earlier, so each one places the stream too late by its own
+ * delay — and a stream's first packets are its slowest. On Shimmer3s over BLE
+ * the first came 40 to 48 ms behind the fastest of the next half-second, in
+ * five streams of five (DEV-1643), which put the whole stream outside the
+ * uncertainty it reported. So the stream is placed by the packet with the least
+ * delay in its first {@link ESTIMATE_WINDOW_MS} of arrivals, and its samples
+ * are provisional until then: see {@link StreamTimeline.settle}, and
+ * `SettlingHold` for holding them. What is left is that fastest packet's own delay, which
+ * the reported uncertainty does not include and which always errs late. The
+ * rule is the firmware doc's (log-and-stream-common
+ * `docs/SHIMMER3_TIMEKEEPING.md` §7.1), and shimmer-host-core has it too.
+ *
+ * `host` is the Consensys method: the host's own clock when the first packet
+ * arrived, carried forward by the device's counter
+ * (`SystemTimestampPlot.java:19-42`). The arrival, not the moment the packet
+ * was decoded, which can be a sample period later: the Java driver stamps a
+ * packet with its first byte's arrival (`ShimmerBluetooth.processDataPacket`),
+ * and shimmer-host-core with the read that carried it. It is the fallback rather than the
  * default because it inherits the host's clock error rather than the sensor's,
  * and a sensor whose clock is set is the better reference for its own data.
+ *
+ * A clock that was never set is no reference at all. It counts from the
+ * device's last reset, so a read of it says how long the device has been on,
+ * and samples placed by it land in 1970. When the device's status says so
+ * ("RTC set", status byte 0 bit 2; {@link StreamTimeline.setClockSet}), a
+ * clock read anchors nothing and the stream is placed by `host` instead, as if
+ * no read had been made. That applies to the exact anchor as much as the
+ * estimate. shimmer-host-core has the same rule.
  */
 /** The sample counter's frequency, on every Shimmer3-family device. */
 declare const TICKS_PER_SECOND = 32768;
@@ -6195,6 +7317,16 @@ declare const MAX_WINDOW_DIVISOR = 8;
  * @param modulo The counter's range, `2 ** timestampBits`.
  */
 declare function reorderWindowTicks(samplingRateHz: number | null | undefined, modulo: number): number;
+/**
+ * How long an estimated (Shimmer3) anchor watches a stream's first arrivals for
+ * the packet with the least delay, in milliseconds of host time from the first.
+ *
+ * Half a second: the first packets of a Shimmer3 stream are slow for a few
+ * hundred milliseconds, and a host holds the samples for this long before it
+ * can give them out. The same window as shimmer-host-core's
+ * `ESTIMATE_WINDOW_MS`.
+ */
+declare const ESTIMATE_WINDOW_MS = 500;
 /** Where a timeline's wall-clock time came from. See the module docblock. */
 type TimelineSource = 'rwc-aligned' | 'rwc-estimated' | 'host';
 /** How wide the device's sample counter is. */
@@ -6234,6 +7366,18 @@ interface StreamStamp {
      * that need a true time axis should drop the sample.
      */
     invalid: boolean;
+    /**
+     * True while an estimated (Shimmer3) anchor is still looking for the packet
+     * with the least delay — see {@link ESTIMATE_WINDOW_MS}. `unixMs` is then the
+     * first packet's placement, and moves by what {@link StreamTimeline.settle}
+     * returns. Hold such a sample until the timeline is no longer
+     * {@link StreamTimeline.settling}, as `SettlingHold` does, rather than
+     * show a time that is about to change.
+     *
+     * The sample that closes the window is provisional too. False for every
+     * other anchor, and when there is none.
+     */
+    provisional: boolean;
 }
 /** What a host should be told about a timeline's anchor. */
 interface TimelineState {
@@ -6248,6 +7392,11 @@ interface TimelineState {
      * Zero for `rwc-aligned` — the arithmetic is exact. Half the measured round
      * trip for the other two, which is the best a single request/response
      * exchange can say about when the far end read its clock.
+     *
+     * For `rwc-estimated` the fastest packet's own delay adds to it, and always
+     * late: the stream is placed by the packet in its first
+     * {@link ESTIMATE_WINDOW_MS} that arrived soonest after it was sampled, and
+     * no packet arrives before it was sampled.
      */
     anchorUncertaintyMs: number;
     /**
@@ -6255,6 +7404,14 @@ interface TimelineState {
      * the anchor is still waiting for its first sample.
      */
     skewMs: number | null;
+    /**
+     * True while an estimated anchor is watching the stream's first
+     * {@link ESTIMATE_WINDOW_MS} of arrivals for the packet with the least delay.
+     * The anchor fields above stay `null` until it is placed, as they do before
+     * the first sample, and the samples stamped meanwhile are
+     * {@link StreamStamp.provisional}.
+     */
+    settling: boolean;
     /**
      * For an aligned anchor, how far this host's clock could have been wrong and
      * still have selected the same wrap of the counter, in milliseconds. `null`
@@ -6335,6 +7492,18 @@ declare class StreamTimeline {
      * restart, whereas the binding is to an unwrapped tick origin that does not.
      */
     private _request;
+    /** An estimated anchor still in its window, or `null`. See {@link settling}. */
+    private _settling;
+    /**
+     * How far the provisional samples move, in ms, once the anchor is placed:
+     * zero or less, and taken by {@link settle}.
+     */
+    private _owedShiftMs;
+    /**
+     * What the device's status last said of its real-world clock: whether it
+     * has been set, or `null` when no status has said. See {@link setClockSet}.
+     */
+    private _clockSet;
     constructor(opts?: StreamTimelineOptions);
     /**
      * Tell the timeline the stream's sampling rate, so that it can size the
@@ -6435,22 +7604,101 @@ declare class StreamTimeline {
      * A client checks this before spending a round trip on the clock: one reading
      * serves every stream of a session.
      */
+    /**
+     * Tell the timeline whether the device's real-world clock has been set: the
+     * status's "RTC set" bit (status byte 0 bit 2), `true` after a host sets the
+     * clock, or `null` when it is not known (a new link, before any status).
+     *
+     * A clock never set does not anchor a stream. It counts from the device's
+     * last reset, so a reading of it is the time since then, not the time of
+     * day, and a stream placed by it would read 1970. With `false`, a clock read
+     * — exact or estimated — is passed over when the next stream's first sample
+     * binds, and that stream is placed on this host's clock (`host`), as it is
+     * when no read was made. `null` uses the read, as a timeline always has.
+     *
+     * Kept across {@link reset}: it is the device's, not the stream's. A stream
+     * already placed is not moved. shimmer-host-core's rule is the same
+     * (`set_timeline_rtc_set`).
+     */
+    setClockSet(set: boolean | null): void;
+    /** Whether the device's clock has been set, as last told; `null` when not known. */
+    get clockSet(): boolean | null;
+    /** The source a request places a stream by: none of the device's clock if it was never set. */
+    private _sourceOf;
+    /** What will place the next stream, before a sample has: see {@link state}. */
+    private _requestedSource;
     get hasAnchorRequest(): boolean;
+    /**
+     * True while an estimated anchor is watching the stream's first
+     * {@link ESTIMATE_WINDOW_MS} of arrivals for the packet with the least delay.
+     * Every sample stamped meanwhile is {@link StreamStamp.provisional}.
+     *
+     * It ends on its own when a sample arrives at or past the window's end
+     * ({@link settleDeadlineHostMs}), that sample included, or when
+     * {@link settle} is called. Only a Shimmer3's `rwc-estimated` anchor
+     * settles, and only when its samples are stamped with their arrival times.
+     */
+    get settling(): boolean;
+    /**
+     * The host time the settling window closes at, or `null` when the timeline
+     * is not settling: {@link ESTIMATE_WINDOW_MS} after the first packet's
+     * arrival. A host that holds samples sets a timer for it, so that a slow
+     * stream, or one that stops arriving, is not held past it.
+     */
+    get settleDeadlineHostMs(): number | null;
+    /**
+     * Place a settling anchor now, by the fastest packet seen so far, and take
+     * how far the provisional samples stamped since it began must move.
+     *
+     * @returns milliseconds to add to each provisional sample's `unixMs`: zero or
+     *   negative, because the fastest packet can only be faster than the first.
+     *   0 when there is nothing owed, including once it has been taken — so a
+     *   host calls it once, when it gives the held samples out.
+     */
+    settle(): number;
     /**
      * Unwrap one sample's counter value and, if anchored, place it on a wall
      * clock.
      *
      * @param raw    The counter value from the packet, wraps included.
-     * @param hostMs The host clock when the packet arrived. Used only to recover
-     *   wraps that went by unseen — see below — never to time the sample, which
-     *   the device's own counter does far better.
+     * @param hostMs The host clock when the packet arrived. Used to recover
+     *   wraps that went by unseen — see below — and to bind an anchor to the
+     *   stream's first sample, never to time later samples, which the device's
+     *   own counter does far better.
+     * @param arrivalMs When the read that carried the packet's last byte arrived,
+     *   for a client that knows it and decodes later — both clients here decode a
+     *   packet only once the next one is in, up to a sample period after it
+     *   arrived. A host anchor binds the stream's first sample at it, and an
+     *   estimated anchor judges each packet's delay by it (DEV-1646). Defaults to
+     *   `hostMs`.
      * @returns the sample's place on the timeline, or, for a packet whose counter
      *   field is an invalid `0x000000`, the previous sample's place with
      *   {@link StreamStamp.invalid} set and the timeline untouched.
      */
-    stamp(raw: number, hostMs?: number): StreamStamp;
+    stamp(raw: number, hostMs?: number, arrivalMs?: number): StreamStamp;
     /** Places an unwrapped tick value on the wall clock, if there is one. */
     private _describe;
+    /**
+     * Weigh one settling sample, and say whether it closes the window.
+     *
+     * Each sample implies an anchor offset — the reading's ticks, less the
+     * sample's unwrapped counter, plus the host's time since the reading — and a
+     * packet's delay adds to it one for one, so the least offset is the packet
+     * with the least delay. Only the part that differs between samples is
+     * compared: arrival less counter, both in milliseconds.
+     *
+     * A sample stamped without an arrival time says nothing about its delay, so
+     * it is neither weighed nor allowed to close the window.
+     */
+    private _watch;
+    /**
+     * End the settling window: bind the anchor to the fastest packet seen, as it
+     * would have been bound had that packet been the first, and owe the
+     * provisional samples the difference.
+     */
+    private _place;
+    /** {@link _place}, if the timeline is settling. */
+    private _placeIfSettling;
     /** @returns the unwrapped tick value, or `null` when the sample is invalid. */
     private _unwrap;
     /**
@@ -6467,8 +7715,24 @@ declare class StreamTimeline {
     /**
      * Turn a pending anchor into a resolved one, now that a sample's unwrapped
      * tick value is known to bind it to.
+     *
+     * An estimated anchor binds to this first sample only provisionally, by its
+     * arrival, and starts settling (see {@link settling}) — when the sample has
+     * an arrival time to judge its delay by. Without one it binds as it always
+     * has.
+     *
+     * A host anchor takes this sample as having happened when its packet
+     * arrived, and the stream is carried forward from there by the device's
+     * counter. So does a clock read of a clock never set ({@link setClockSet}).
+     * An exact anchor binds at `hostMs`, which only chooses its wrap.
      */
     private _resolveAnchor;
+    /**
+     * The anchor a clock reading gives when bound to the sample at `unwrapped`
+     * that arrived at host time `at`, or `null` for a reading that has no clock
+     * value to bind.
+     */
+    private _bind;
     /**
      * What a host should show about this timeline.
      *
@@ -6478,7 +7742,10 @@ declare class StreamTimeline {
      * question of whether a sample has bound the anchor yet.
      */
     get state(): TimelineState;
-    /** True once wall-clock time is available. */
+    /**
+     * True once wall-clock time is available — for an estimated anchor, once it
+     * has been placed, not while it is {@link settling}.
+     */
     get anchored(): boolean;
 }
 
@@ -7220,257 +8487,6 @@ declare function parsePressureCalibrationResponse(payload: Uint8Array): Pressure
 declare function compensatePressure(calibration: PressureCalibration | null, rawPressure: number, rawTemperature: number, oversampling?: number): CompensatedPressure | null;
 
 /**
- * What a Shimmer says about itself when asked: which Bluetooth module it
- * carries, and which board it is.
- *
- * The VALUES are the same whichever way a host reaches the sensor: one set of
- * SR codes, one set of module version strings, arriving over BLE, classic
- * Bluetooth and the dock alike. That is why the tables and the formatting live
- * here rather than inside a client.
- *
- * Two clients read them today — `Shimmer3RClient` and `WiredShimmerClient`.
- * `Shimmer3Client`, the classic-Bluetooth-only client, does not: it has no
- * identity reads of its own yet. Nothing here is Shimmer3R-specific, so it is
- * a matter of adding the two reads rather than of extending this module.
- */
-/** Shimmer platform, from the hardware id the sensor reports. */
-declare const SHIMMER_PLATFORM_NAMES: Readonly<Record<number, string>>;
-/**
- * SR code → board name, from the Java driver's `mMapOfShimmerHardware`
- * (`ShimmerVerDetails.java:136-169`), whose codes match the firmware's own
- * `SR_BOARD_CODES` enum (`Boards/shimmer_boards.h:26-43`) exactly.
- *
- * These are NOT Shimmer3-only. A Shimmer3R reports the same codes for the
- * same sensor configurations — the firmware tests for them without regard to
- * platform, and in one place explicitly pairs `HW_ID_SHIMMER3R` with
- * `EXP_BRD_EXG_UNIFIED` (`Boards/shimmer_boards.c:136-137`).
- *
- * Codes 56-59 and 61-68 (ShimmerGQ, Shimmer4, ECGmd and the Verisense family)
- * are in the Java map but omitted here: they are other product lines, this SDK
- * addresses them through their own clients, and a Shimmer3-family sensor
- * reporting one of them would be a fault worth showing raw rather than naming.
- */
-declare const SHIMMER_SR_BOARD_NAMES: Readonly<Record<number, string>>;
-/** The three bytes at the start of the daughter-card id page. */
-interface ShimmerSrBoard {
-    boardId: number;
-    boardRev: number;
-    specialRev: number;
-}
-/**
- * `SR48-3-0` — the form Shimmer's own product documentation and labels use.
- *
- * The Java driver's `getBoardVerString()` (`ExpansionBoardDetails.java:100-102`)
- * joins the same three numbers with dots instead. Hyphens are used here
- * because that is what is printed on the boards.
- */
-declare function formatShimmerSrCode(board: ShimmerSrBoard): string;
-/**
- * True when the daughter-card id page holds a real board rather than one of
- * the two "nothing here" patterns — all zeroes (never written) or all 0xFF
- * (erased). Port of `isExpansionBoardValid()`
- * (`ExpansionBoardDetails.java:104-111`).
- */
-declare function isShimmerSrBoardValid(board: ShimmerSrBoard | null | undefined): board is ShimmerSrBoard;
-/**
- * True when `board` is `SR<boardId>` at revision `rev`-`specialRev` or later:
- * the rev is compared first, and the special rev only breaks a tie. Port of
- * the firmware's `ShimBrd_isBoardSrNumberGte()`
- * (`Boards/shimmer_boards.c:325-335`).
- *
- * A board with a different id is never "at least" anything, whatever its
- * revision — revision numbers are per board id and mean nothing across them.
- * Nor is an unprogrammed page: the firmware refuses an id of 0x00 or 0xFF
- * before comparing, because all-0xFF would pass every `>=`.
- */
-declare function isShimmerSrBoardAtLeast(board: ShimmerSrBoard | null | undefined, boardId: number, rev: number, specialRev: number): boolean;
-/**
- * The daughter-card identity page: page 0 of the board's CAT24C16 EEPROM,
- * absolute bytes 0-15. Only its first three bytes mean anything to a
- * Shimmer3 or Shimmer3R (`Boards/shimmer_boards.c`, which reads
- * `exp_brd_id`, `exp_brd_major` and `exp_brd_minor` and nothing past them).
- */
-declare const SHIMMER_SR_ID_PAGE_SIZE = 16;
-/**
- * The SR codes a Shimmer3R is built on: the five fourth-generation boards in
- * the "Shimmer3R revision quick reference" of log-and-stream-common's
- * `docs/SHIMMER3_BOARD_REVISIONS.md`. A Shimmer3R has no separate expansion
- * board, so its page names the main board itself.
- */
-declare const SHIMMER3R_SR_BOARD_IDS: readonly number[];
-/**
- * The SR codes a Shimmer3 can carry: every board in
- * {@link SHIMMER_SR_BOARD_NAMES} that is fitted to a sensor. The docks
- * (SR41 Base15U, SR42 Base6U) and the Span (SR9) are left out: they are
- * products of their own, and a sensor that claimed to be one would be
- * misprogrammed.
- */
-declare const SHIMMER3_SR_BOARD_IDS: readonly number[];
-/** One entry of the list a host offers when it programs an SR number. */
-interface ShimmerSrBoardChoice {
-    boardId: number;
-    /** `'ECG/EMG/Resp'`. */
-    name: string;
-    /** `'ECG/EMG/Resp (SR47)'`, the form Consensys's own list uses. */
-    label: string;
-}
-/**
- * `'ECG/EMG/Resp (SR47)'` for a named code, `'SR232'` for one this SDK has no
- * name for. The form is Consensys's (`PnlExpBrdIdSelection.createListOfExpBrds`).
- */
-declare function formatShimmerSrBoardName(boardId: number): string;
-/**
- * The boards a host should offer when it programs a sensor's SR number, in SR
- * order, each with its friendly name.
- *
- * `hardwareVersion` 10 (Shimmer3R) gives {@link SHIMMER3R_SR_BOARD_IDS};
- * anything else, a Shimmer3 or a sensor that has not said, gives
- * {@link SHIMMER3_SR_BOARD_IDS}, which contains the Shimmer3R's five.
- *
- * GSR+ and Bridge Amplifier+ each appear twice on a Shimmer3, as the
- * separate-board and the unified-board code. The label's SR number is what
- * tells them apart.
- */
-declare function listShimmerSrBoards(hardwareVersion?: number | null): ShimmerSrBoardChoice[];
-/**
- * Check that `board` can be written as an SR identity, and throw if not.
- *
- * - `boardId` is an integer 1..254. 0x00 and 0xFF are the two "nothing here"
- *   patterns ({@link isShimmerSrBoardValid}), so writing either would leave
- *   the sensor with no board at all; the firmware treats both as unset
- *   (`ShimBrd_isDaughterCardIdSet`).
- * - `boardRev` and `specialRev` are integers 0..255, one byte each.
- *
- * A code outside the SR table is accepted: a board newer than this SDK has to
- * be programmable. It is the host's job to warn about one.
- */
-declare function assertShimmerSrBoardWritable(board: ShimmerSrBoard): void;
-/**
- * The 16-byte identity page that programs `board`:
- * `[boardId, boardRev, specialRev, 0xFF × 13]`.
- *
- * Port of the Java driver's `ExpansionBoardDetails.generateExpBrdIdArray`,
- * which is what Consensys writes: the whole page, so bytes left over from an
- * earlier programming do not survive. Bytes 3-4 are reserved and 5-10 carry a
- * MAC on a ShimmerGQ 802.15.4 board only, so a Shimmer3 or Shimmer3R leaves
- * them erased.
- *
- * Throws as {@link assertShimmerSrBoardWritable} does.
- */
-declare function buildShimmerSrIdPage(board: ShimmerSrBoard): Uint8Array;
-/** True when `a` and `b` name the same board, revision and special revision. */
-declare function isSameShimmerSrBoard(a: ShimmerSrBoard | null | undefined, b: ShimmerSrBoard | null | undefined): boolean;
-/** A sensor's board identity, ready to render. */
-interface ShimmerHardwareDescription {
-    /** `'Shimmer3'` / `'Shimmer3R'`, or null when the hardware id is unknown. */
-    platform: string | null;
-    /** `'GSR+'`, or null when the SR code is not in {@link SHIMMER_SR_BOARD_NAMES}. */
-    boardName: string | null;
-    /** `'SR48-3-0'`, or null when no valid board was read. */
-    srCode: string | null;
-    /**
-     * Everything known, as one line: `'Shimmer3R GSR+ (SR48-3-0)'`. Degrades a
-     * piece at a time — an unnamed SR code gives `'Shimmer3R (SR52-1-0)'`, no
-     * board at all gives `'Shimmer3R'`, a hardware id outside
-     * {@link SHIMMER_PLATFORM_NAMES} gives `'hardware id 7 GSR+ (SR48-3-0)'`, a
-     * board with no platform gives `'GSR+ (SR48-3-0)'`, and nothing known at all
-     * gives `'unknown hardware'`.
-     */
-    label: string;
-}
-/**
- * Describe a sensor's hardware for display: platform, board name and SR code.
- *
- * Every part is optional because every part can be missing in practice — an
- * older firmware that does not answer the hardware-version command, a board
- * whose id page was never written, an SR code newer than this table.
- */
-declare function describeShimmerHardware(hardwareVersion: number | null | undefined, board?: ShimmerSrBoard | null): ShimmerHardwareDescription;
-/** Which module answered the version query. */
-type BluetoothModuleFamily = 'rn41' | 'rn42' | 'rn4678' | 'cyw20820' | 'unknown';
-/**
- * One row of the known-module table: the substring to look for, and what to
- * call the module when it is found.
- */
-interface BluetoothModuleVersionEntry {
-    /** Substring searched for in the module's own reply. */
-    match: string;
-    family: BluetoothModuleFamily;
-    model: string;
-    version: string;
-}
-/**
- * The Bluetooth module replies the Shimmer3 firmware is known to capture,
- * ported from the Java driver's `BT_MODULE_VERSION` enum
- * (`BluetoothModuleVersionDetails.java:15-39`) — its middle column is the
- * substring, its third column the user-facing name.
- *
- * Two of the Java names disagree with the reply they are matched against and
- * are corrected here, because a host that shows a version the module did not
- * report is worse than one that shows none:
- *
- * - `RN4678 V1.13.5` was labelled `v1.15.5`
- * - `RN4678 V1.22` was labelled `v1.23`, the same as the entry below it
- *
- * HARDWARE-VERIFY: transcribed from the Java table, not from modules of each
- * revision. The substrings are what matter and they come from the modules'
- * own datasheet-documented replies, but only RN4678 v1.23 and the CYW20820
- * have been seen by this SDK.
- */
-declare const BLUETOOTH_MODULE_VERSIONS: readonly BluetoothModuleVersionEntry[];
-/** Extra fields the CYW20820 reports alongside its application version. */
-interface Cyw20820VersionDetails {
-    /** Stack build, as the firmware prints it: `0x00000000`. */
-    stack: string;
-    /** EZ-Serial protocol version: `0x0000`. */
-    protocol: string;
-    /** Module hardware revision: `0x00`. */
-    hardware: string;
-}
-/** A parsed answer to the Bluetooth-module version query. */
-interface BluetoothModuleVersion {
-    /** Exactly what the sensor reported, control characters and all. */
-    raw: string;
-    family: BluetoothModuleFamily;
-    /** `'RN4678'` / `'CYW20820'`, or null when the reply is not recognised. */
-    model: string | null;
-    /** `'1.23'` / `'1.4.18.18'`, or null when the reply is not recognised. */
-    version: string | null;
-    /**
-     * What to show a user. A recognised module gives `'RN4678 v1.23'`; an
-     * unrecognised non-empty reply gives the reply itself, trimmed, because it
-     * is more informative than "unknown"; an empty reply gives
-     * `'not reported'`.
-     */
-    label: string;
-    /** Present only for the CYW20820. */
-    details?: Cyw20820VersionDetails;
-}
-/**
- * Parse the reply to `GET_BT_VERSION_STR_COMMAND` (0xA1).
- *
- * The reply is whatever the Bluetooth module said when the firmware asked it,
- * passed through unaltered apart from the RN4678's trailing `CMD>` prompt,
- * which the firmware strips (`Comms/shimmer_bt_uart.c:442-458`). So there is
- * no single grammar: an RN module answers with a Roving Networks / Microchip
- * banner, and a Shimmer3R answers with a line the Shimmer firmware composes
- * itself from the CYW20820's binary version record.
- *
- * Never throws, and the signature says so: `null` and `undefined` are accepted
- * because this parses a payload read off a device, and the SDK is consumed from
- * plain JavaScript as well as TypeScript. A caller should not need a cast to
- * hand it whatever a read actually produced.
- *
- * An unrecognised reply is returned with `family: 'unknown'` and
- * the raw text as its label — the Java equivalent has a bug here that returns
- * an empty name instead (its `NOT_READ` row carries an empty comparison
- * string, which `String.contains` matches against every input, so an
- * unrecognised module is reported as "not read"). What the module actually
- * said is the most useful thing a host can show.
- */
-declare function parseBluetoothModuleVersion(raw: string | Uint8Array | null | undefined): BluetoothModuleVersion;
-
-/**
  * Which pressure part a Shimmer3R carries, when the sensor will not say.
  *
  * The in-band answer is the 0xA7 reply's sensor id (see `./types.ts`), but two
@@ -7705,7 +8721,13 @@ type FactoryTestFailureReason =
 /** Another factory test is running, or its report is still draining. */
  | 'busy'
 /** The link dropped mid-test. */
- | 'disconnected';
+ | 'disconnected'
+/**
+ * The sensor's firmware does not run this suite: it would acknowledge it and
+ * print nothing (`shimmer3FactoryTestRefusal`). Refused before anything is
+ * sent.
+ */
+ | 'unsupported';
 /** An error raised by the factory-test runner, tagged with a machine-readable reason. */
 declare class FactoryTestError extends Error {
     readonly reason: FactoryTestFailureReason;
@@ -8069,6 +9091,12 @@ declare function msToRtcBytesLE(milliseconds: number): Uint8Array;
  * the Shimmer3/3R scope: Shimmer3 requires SDLog/LogAndStream/StroKare firmware;
  * Shimmer3R is supported on any firmware. The GQ/Shimmer4 branches are ported
  * verbatim for completeness.
+ *
+ * A Verisense on the NeuroLynQ node firmware is supported too (DEV-1636): the
+ * node serves the clock write over the dock as a GQ does (verisense-firmware
+ * `gq_dock_dispatch.c`, `GQ_DOCK_PROP_RWC_CFG_TIME`). That branch is the Java
+ * driver's DEV-1047 one (ShimmerResearch/Shimmer-Java-Android-API#308, open
+ * on 30 Nov 2026), not yet on its master.
  */
 declare function isSupportedRtcConfigViaUart(hwVer: number, fwId: number): boolean;
 /** Sentinel: not enough bytes buffered yet to know the message length. */
@@ -8450,6 +9478,19 @@ declare function shimmer3SupportsBatteryRequest(fw: Shimmer3FwVersion, hardwareV
  * read as accepted.
  */
 declare function shimmer3SupportsSetFeature(fw: Shimmer3FwVersion, hardwareVersion: number): boolean;
+/**
+ * Whether this firmware can arm a reboot on disconnect (SET_FEATURE feature 2,
+ * FEATURE_REBOOT_ON_DISCONNECT): LogAndStream 1.1.9 on a Shimmer3R and 1.1.4
+ * on a Shimmer3. The feature came with the names record (log-and-stream-common
+ * DEV-949, `a62f315`), well after SET_FEATURE itself
+ * ({@link shimmer3SupportsSetFeature}). shimmer-host-core gates it at the same
+ * release (`names::unsupported`).
+ *
+ * Firmware between the two has SET_FEATURE but only features 0 and 1, and
+ * NACKs any other (`ShimBt_processCmd`, `sendNack = 1`). Firmware older than
+ * SET_FEATURE would run the bytes as commands. So neither is sent it.
+ */
+declare function shimmer3SupportsRebootOnDisconnect(fw: Shimmer3FwVersion, hardwareVersion: number): boolean;
 /**
  * Whether this firmware might record audio (DEV-99), and so is worth asking:
  * Shimmer3R LogAndStream v1.01.025 or later. False rules it out without
@@ -10141,6 +11182,28 @@ type SensorBitmapShimmer3Key = keyof typeof SensorBitmapShimmer3;
 declare function channelIdToSensorBit(id: number): number;
 
 /**
+ * The rate the Java driver sets when asked for `rateHz`
+ * (`ShimmerDevice.correctSamplingRate`): clamped to 1-2048 Hz, the clock over
+ * the next divider up if that is within 0.05 of exact, else over the one below,
+ * rounded to two decimals. 100 Hz gives 100.21 Hz. A rate that is not a number
+ * passes both clamps and rounds to 0, as in Java.
+ */
+declare function correctShimmerSamplingRate(rateHz: number): number;
+/**
+ * The 16-bit divider written for a sampling rate: the rate's own divider if it
+ * is already the clock over a whole one, else what the Java driver writes for
+ * it, `Math.round(32768 / correctShimmerSamplingRate(rateHz))`. 100 Hz gives
+ * 327, 10 Hz 3277, 1000 Hz 32 (1024 Hz), and anything above 2048 Hz 16. Run the
+ * result through {@link divisorToSamplingRate} to tell a user the rate the
+ * device will actually sample at.
+ *
+ * @throws for a rate that is not a positive number
+ */
+declare function samplingRateToDivisor(rateHz: number): number;
+/** The rate a given divisor actually produces: `32768 / divisor`. */
+declare function divisorToSamplingRate(divisor: number): number;
+
+/**
  * Configuration option tables for the Shimmer3 / Shimmer3R families.
  *
  * Every table is the set of values a firmware config field will accept, paired
@@ -10336,19 +11399,7 @@ declare const SHIMMER3_BT_BAUD_RATE_OPTIONS: readonly Shimmer3SensorOption[];
  * treat this as a picker's contents, not a validation set.
  */
 declare const SHIMMER3_SAMPLING_RATES_HZ: readonly number[];
-/**
- * Convert a sampling rate to the 16-bit divisor SET_SAMPLING_RATE_COMMAND
- * carries: `floor(32768 / rateHz)`, clamped to 1…0xFFFF.
- *
- * Mirrors `Shimmer3RClient.setSamplingRate` (and Java's
- * `ShimmerObject#setSamplingRateShimmer`). The floor is why a requested rate
- * and the applied one differ: run the result back through
- * {@link divisorToSamplingRate} to find out what the device will actually do
- * before telling a user it is sampling at their number.
- */
-declare function samplingRateToDivisor(rateHz: number): number;
-/** The rate a given divisor actually produces: `32768 / divisor`. */
-declare function divisorToSamplingRate(divisor: number): number;
+
 /** A friendly name for one bit of the Shimmer3 sensor-enable bitmap. */
 interface Shimmer3SensorLabel {
     /** Display name, following the Shimmer software's own vocabulary. */
@@ -10537,6 +11588,18 @@ declare function readInfoMemFieldValue(bytes: Uint8Array, field: InfoMemFieldDef
  * updated (and both read-modify-write).
  */
 declare function writeInfoMemFieldValue(bytes: Uint8Array, field: InfoMemFieldDefinition, layout: InfoMemLayout, value: number | string | Uint8Array | readonly string[]): void;
+/** What {@link infoMemFieldsFor} may be told about the parts fitted. */
+interface InfoMemFieldsForOptions {
+    /**
+     * The pressure sensor the device carries, which decides the labels of the
+     * pressure-resolution field: the 0xA7 sensor id (`PRESSURE_SENSOR_ID`), an
+     * SD header's byte 224, or `isBmp581PresentPerSrNumber` on a Shimmer3R.
+     * Without it, a Shimmer3 takes its IMU generation's part (the BMP180 on the
+     * old IMU, the BMP280 on the new), and a Shimmer3R the BMP581's list, the
+     * wider of its two.
+     */
+    pressureSensor?: PressureSensorKind | null;
+}
 /**
  * The schema fields that apply to a given part generation, in schema order.
  *
@@ -10545,8 +11608,12 @@ declare function writeInfoMemFieldValue(bytes: Uint8Array, field: InfoMemFieldDe
  * them. Without one,
  * fields on a byte only some firmware has are left out, so a caller that reads
  * every field it is given never meets an offset the layout does not define.
+ *
+ * The pressure-resolution field carries the labels of the part fitted
+ * (DEV-1637), as the Java driver and shimmer-host-core offer them: see
+ * {@link InfoMemFieldsForOptions.pressureSensor}.
  */
-declare function infoMemFieldsFor(generation: Shimmer3Generation, layout?: InfoMemLayout): InfoMemFieldDefinition[];
+declare function infoMemFieldsFor(generation: Shimmer3Generation, layout?: InfoMemLayout, opts?: InfoMemFieldsForOptions): InfoMemFieldDefinition[];
 /**
  * Expansion-board revision that marks a Shimmer3 base board as "new IMU"
  * (LSM303AH + ICM20948 instead of LSM303DLHC + MPU9150).
@@ -10573,16 +11640,24 @@ declare const NEW_IMU_EXP_REV: Readonly<{
  * Decide which part generation a device is.
  *
  * - hardware id 10 (`HW_ID.SHIMMER_3R`) → `'shimmer3r'`
- * - hardware id 3 → new-vs-old IMU from the expansion-board revision:
- *   revision >= the board's {@link NEW_IMU_EXP_REV} threshold (or the
- *   `ANY_EXP_BRD_WITH_SPECIAL_REV` sentinel 171) means new IMU
- * - anything else, or no board info → `'shimmer3-old-imu'` (the safe default:
+ * - hardware id 3 → new or old IMU by the Java driver's own list
+ *   (`ShimmerObject.isSupportedNewImuSensors`), the one
+ *   `shimmer3ImuGenerationOfBoard` and the SD decoder apply: SR31 from
+ *   revision 6; SR47, SR48, SR49, SR36 and SR38 from revision 3; or any board
+ *   with special revision 171 (any expansion board on a new-IMU base board)
+ * - anything else, a board not in that list, a blank id page, or no board
+ *   info → `'shimmer3-old-imu'` (the Java driver's answer, and the safe one:
  *   the LSM303DLHC/MPU9150 option tables are the older, narrower ones)
+ *
+ * Until 0.5.34 any board other than SR31 counted as new from revision 3 (so a
+ * blank page, 255, did too), and revision 171 stood in for the special
+ * revision (DEV-1637). Pass `specialRev` for the 171 case to be seen.
  */
 declare function inferShimmer3Generation(ctx: InfoMemContext, expansionBoard?: {
     boardId: number;
     boardRev: number;
-}): Shimmer3Generation;
+    specialRev?: number;
+} | null): Shimmer3Generation;
 
 /**
  * Default trial identity for a Shimmer3/Shimmer3R configuration.
@@ -10910,6 +11985,47 @@ declare function deriveLis2dw12ConfigOnEnableChange(opts: {
     enabled: boolean;
     samplingRateHz: number;
 }): Lis2dw12AccelDefaults;
+/** The divider for "low-power gyro": 255, 31.25 Hz. */
+declare const MPU9X50_RATE_LOW_POWER = 255;
+/**
+ * The MPU9x50 sample-rate divider for a packet rate, as
+ * `setMPU9150GyroAccelRateFromFreq` sets it: `floor(8000 / rate - 1)`, the
+ * rate clamped to 4-8000 Hz and the divider to 255; or 255 when neither the
+ * gyro nor the MPU9x50's accelerometer is on, or in low-power mode.
+ *
+ * Like the LSM6DSV, the chip has no low-power bit: the driver reads the mode
+ * back from a divider of 255 (`checkLowPowerGyro`). Pass `lowPower`
+ * explicitly, as the stored divider says it, or leave it off.
+ *
+ * @param opts.enabled whether the gyro or the MPU9x50's accelerometer is on
+ *   (`checkIfAMpuGyroOrAccelEnabled`)
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower low-power mode, which keeps the divider at 255
+ * @returns the divider to store in ConfigSetupByte1
+ */
+declare function deriveMpu9x50GyroAccelRate(opts: {
+    enabled: boolean;
+    samplingRateHz: number;
+    lowPower?: boolean;
+}): number;
+/**
+ * The divider to store when the gyro has just been turned on or off, as
+ * `setDefaultMpu9150GyroSensorConfig` and then the rate derivation leave it.
+ * With the MPU9x50's accelerometer off, turning the gyro on takes it out of
+ * low-power mode and turning it off puts it in; with the accelerometer on, the
+ * mode is left as it was.
+ *
+ * @param opts.gyroEnabled the gyro's state being applied
+ * @param opts.accelEnabled whether the MPU9x50's accelerometer is on
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower the current mode, from the stored divider (255)
+ */
+declare function deriveMpu9x50RateOnEnableChange(opts: {
+    gyroEnabled: boolean;
+    accelEnabled?: boolean;
+    samplingRateHz: number;
+    lowPower?: boolean;
+}): number;
 
 /**
  * Wire protocol for Shimmer3R SD-card file transfer over BLE.
@@ -11005,6 +12121,13 @@ declare const SD_MAX_PATH_LEN = 96;
 declare const SD_BLOCK_PAYLOAD_MIN = 64;
 declare const SD_BLOCK_PAYLOAD_MAX = 1024;
 declare const SD_BLOCK_PAYLOAD_DEFAULT = 512;
+/**
+ * How long a read window waits, after its last command, for an ACK still owed
+ * to it and, once aborted, for the device to end the window: the ACK of
+ * SD_TRANSFER_ABORT can come after the window's closing frame (DEV-1630). The
+ * same wait as shimmer-host-core's `ABORT_WAIT_MS`.
+ */
+declare const SD_ABORT_WAIT_MS = 2000;
 interface SdDirEntry {
     name: string;
     isDir: boolean;
@@ -11060,7 +12183,15 @@ declare function sdXferStatusToString(status: number): string;
 declare function sdCrc16(data: Uint8Array, len?: number): number;
 /** Encode and validate a card path (ASCII, 1..96 bytes). */
 declare function encodeSdPath(path: string): Uint8Array;
-/** Decode a FAT date/time pair; null when unset or invalid. */
+/**
+ * Decode a FAT date/time pair as UTC; null when unset or invalid.
+ *
+ * UTC because that is what the firmware writes (DEV-1630): it stamps each file
+ * from its RTC (log-and-stream-common `ShimSd_setFileTimestamp`), whose
+ * calendar it works out from the Unix ticks the host sets, with no time zone
+ * (`ShimRtc_ticks2Rtc`). shimmer-host-core reads them the same way
+ * (`fat_time_ms`). Before 0.5.31 they were read as the host's local time.
+ */
 declare function fatDateTimeToDate(fdate: number, ftime: number): Date | null;
 declare function buildListDirCmd(path: string, startIdx?: number, maxEntries?: number): Uint8Array;
 declare function buildStatCmd(path: string): Uint8Array;
@@ -11532,6 +12663,16 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      */
     private _timeline;
     /**
+     * Holds a stream's first frames while an estimated anchor settles: only a
+     * Shimmer3 (`generation === 'shimmer3'`) after {@link getRtcTime}, whose
+     * stream is placed by its fastest packet in the first half-second
+     * (DEV-1646). A Shimmer3R's exact anchor and a host anchor never settle, so
+     * their frames go straight through. See {@link SettlingHold}.
+     */
+    private _streamHold;
+    /** When each byte in {@link _rxBuf} arrived, so a packet is timed by its arrival. */
+    private readonly _rxArrivals;
+    /**
      * Whether {@link startStreaming} reads the real-world clock first, to place
      * samples on a wall clock. Default true; one round trip.
      */
@@ -11971,8 +13112,10 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      */
     private _setSensors;
     /**
-     * Set the sampling rate.
-     * The firmware expects a 16-bit divisor: `divisor = floor(32768 / rateHz)`.
+     * Set the sampling rate. The firmware takes a 16-bit divisor; this writes
+     * the one the Java driver writes for the rate ({@link samplingRateToDivisor},
+     * DEV-1631), so 100 Hz gives 327 and runs at 100.21 Hz. `appliedHz` is the
+     * rate the device will sample at.
      */
     setSamplingRate(rateHz: number): Promise<{
         requestedHz: number;
@@ -12068,12 +13211,25 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      * active SD recording, and clears the request either way - it is strictly
      * one-shot and never carries into a later disconnect.
      *
-     * Requires firmware with FEATURE_REBOOT_ON_DISCONNECT support; firmware
-     * with SET_FEATURE but not this feature NACKs it. Firmware older than
-     * SET_FEATURE itself (`shimmer3SupportsSetFeature`) is not sent it, and
-     * this throws: there the bytes would run as commands and be ACKed.
+     * Needs the release that brought the names record: LogAndStream v1.01.004
+     * on a Shimmer3, v1.01.009 on a Shimmer3R
+     * (`shimmer3SupportsRebootOnDisconnect`). On older firmware this throws
+     * without sending anything. Firmware that has SET_FEATURE but not this
+     * feature would NACK it, and firmware older than SET_FEATURE would run the
+     * bytes as commands and ACK them.
      */
     setRebootOnDisconnect(enabled: boolean): Promise<void>;
+    /**
+     * Why this firmware can't arm a reboot on disconnect, or null if it can
+     * (`shimmer3SupportsRebootOnDisconnect`: LogAndStream v1.01.004 on a
+     * Shimmer3, v1.01.009 on a Shimmer3R). A version that can't be read counts
+     * as can't.
+     *
+     * As in {@link _hasSetFeature}, the device's hardware version is read only
+     * where it decides, between the two thresholds, so firmware from v1.01.009
+     * costs no extra round trip.
+     */
+    private _rebootOnDisconnectRefusal;
     /**
      * Opt this connection in to (or out of) the event channel's records
      * (SET_FEATURE / FEATURE_EVENT_STREAM, DEV-971). Once in, every button and
@@ -12104,10 +13260,17 @@ declare class Shimmer3RClient extends BaseShimmerClient {
     supportsEventChannel(): Promise<boolean>;
     /**
      * Whether the firmware has SET_FEATURE (0xB7) and NACKs a feature it does
-     * not know: LogAndStream_Shimmer3R v1.00.052 on, where it came with
-     * log-and-stream-common (`shimmer3SupportsSetFeature`). Older firmware drops
-     * the 0xB7 byte unanswered and runs the two bytes after it as commands, and
-     * ACKs them, so a SET_FEATURE there would read as accepted.
+     * not know: it came with log-and-stream-common, in LogAndStream_Shimmer3R
+     * v1.00.052 and LogAndStream_Shimmer3 v1.00.017 (`shimmer3SupportsSetFeature`,
+     * the Java driver's `ShimmerVerObject.isSupportedSetFeature`). Older firmware
+     * drops the 0xB7 byte unanswered and runs the two bytes after it as
+     * commands, and ACKs them, so a SET_FEATURE there would read as accepted.
+     *
+     * The device's own hardware version decides which threshold applies
+     * (DEV-1631): this client drives a Shimmer3 too, and gating every device at
+     * the Shimmer3R's v1.00.052 refused a Shimmer3 on any release it has. It is
+     * read only where it decides, between the two thresholds, so firmware from
+     * v1.00.052 costs no extra round trip.
      */
     private _hasSetFeature;
     /**
@@ -12575,6 +13738,18 @@ declare class Shimmer3RClient extends BaseShimmerClient {
         unixMs: number;
     }>;
     /**
+     * Read the status once a link, after a clock read, if no status has said
+     * yet whether the clock was ever set: a clock never set anchors no stream,
+     * exact or estimated, which is then placed on this host's clock (see
+     * `StreamTimeline.setClockSet`). Every status this link reports keeps it
+     * current after that ({@link _rememberStatus}), and a clock write sets it.
+     *
+     * Best-effort: a read that fails leaves it unknown, and the clock read is
+     * used, as it always was. shimmer-host-core reads the status in its
+     * handshake for the same purpose.
+     */
+    private _learnClockSet;
+    /**
      * Set the device's real-world clock (SET_RWC_COMMAND) to the given Unix
      * millisecond time, encoded as 64-bit little-endian 32768 Hz ticks via the
      * same {@link msToRtcBytesLE} helper as the dock path (truncating, matching
@@ -12644,16 +13819,20 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      */
     private _writeExgConfig;
     /**
-     * Shimmer3R-only: overwrite REG1's (bank byte 0) low 3 bits with the ADS1292R
-     * oversampling ratio for the current sampling rate. This reproduces exactly
-     * what the previous `_writeExgPages` did — `exg[4] = ((exg[4] >> 3) << 3) |
-     * ratio`, where byte 4 of the old 14-byte instruction was register byte 0 — and
-     * keeps using {@link getOversamplingRatioADS1292R} rather than the codec's
-     * `exgRateSettingFromFreq`. The two disagree on purpose: this one uses strict
-     * `<` thresholds (calibration.ts:89, the live-BT path) where the docked
-     * InfoMem/config-generation path uses `<=` (SensorEXG.setExGRateFromFreq), so
-     * they differ at exactly the boundary rates. Classic Shimmer3 does neither —
-     * ShimmerBluetooth.writeEXGConfiguration writes reg[0] verbatim (:4224).
+     * Overwrite REG1's (bank byte 0) low 3 bits, the ADS1292R data rate, with the
+     * setting for the current sampling rate, as the previous `_writeExgPages` did
+     * (`exg[4] = ((exg[4] >> 3) << 3) | ratio`, byte 4 of the old 14-byte
+     * instruction being register byte 0).
+     *
+     * The setting is `exgRateSettingFromFreq`, the Java driver's
+     * `setExGRateFromFreq` (`ShimmerObject.java:8374-8396`), which shimmer-host-core
+     * follows too (`configure.rs` `exg_rate`). The driver writes the banks verbatim
+     * (`ShimmerBluetooth.writeEXGConfiguration`, :5049-5052) with the rate
+     * setExGRateFromFreq put in them when the preset was built (`setDefaultExgCommon`,
+     * `ShimmerObject.java:7606`), and no Java path keeps 8 kHz above 8 kHz. Until
+     * 0.5.42 this used `getOversamplingRatioADS1292R` (calibration.ts), which does: the client's
+     * rates are 32768/divider, so the two differed only at dividers 1-4 (8192 Hz and
+     * up), where it wrote 8 kHz and the driver writes 500 Hz (DEV-1654).
      */
     private _injectOversamplingRatio;
     /**
@@ -13118,6 +14297,22 @@ declare class Shimmer3RClient extends BaseShimmerClient {
     private _prepareStreamTimeline;
     /** Where the streamed wall-clock times come from, and how well. */
     get timelineState(): TimelineState;
+    /**
+     * Give one decoded frame to {@link onStreamFrame}, its wall-clock time moved
+     * by `shiftMs` — non-zero only for a frame held while a Shimmer3's estimated
+     * anchor settled ({@link _streamHold}).
+     *
+     * @returns false when the handler ended the link, so nothing more of it is
+     *   given out.
+     */
+    private _giveStreamFrame;
+    /**
+     * Append bytes to the stream buffer, noting when they arrived. Every append
+     * goes through here, so {@link _rxArrivals} can time any byte still
+     * buffered. A remainder held back from an earlier read is timed now, a few
+     * microtasks after it came.
+     */
+    private _appendRx;
     /** The calibration state one decoded frame is converted against. */
     private _streamCalibrationState;
     /**
@@ -13707,6 +14902,8 @@ declare class Shimmer3RClient extends BaseShimmerClient {
     private _sdExpect;
     /** Fails the SD read window in flight, if there is one: see _resetLinkProtocolState. */
     private _sdWindowFail;
+    /** Aborts the SD read window in flight, if there is one: see sdAbortTransfer. */
+    private _sdWindowAbort;
     private _sdFrameListener;
     private _sdCrcErrorListener;
     private _sdKnownSession;
@@ -13746,7 +14943,12 @@ declare class Shimmer3RClient extends BaseShimmerClient {
     /** Ask the firmware to abandon the in-flight read window, if any.
      * Deliberately NOT gated on {@link supportsSdTransfer}: it runs in cleanup
      * paths (abort signals, disconnects) where an extra version probe could
-     * fail, and old firmware just ignores the unknown opcode. */
+     * fail, and old firmware just ignores the unknown opcode.
+     *
+     * With a window in flight this is that window's abort (see
+     * {@link sdReadFileWindow}): it sends SD_TRANSFER_ABORT once, however often
+     * it is called, and resolves when the window has ended. Otherwise it sends
+     * the abort and waits for its ACK. */
     sdAbortTransfer(): Promise<void>;
     /**
      * Read one window of a file. The firmware streams the window as CRC'd
@@ -13754,6 +14956,29 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      * with the closing status frame. Rejects on stall, CRC failure or sequence
      * gap — the caller re-requests from its last good offset (the firmware is
      * stateless, so a fresh window is always a valid resume).
+     *
+     * **The window keeps the link until the device has finished with it**
+     * (DEV-1630, as shimmer-host-core does since DEV-1605). The firmware ACKs
+     * SD_FILE_READ and SD_TRANSFER_ABORT on its command path and sends the
+     * window's frames from its transfer task, so an ACK can come after the
+     * window's closing frame. An abort's usually does: when the device has
+     * already sent the whole window, up to 37 KB on BLE, it ACKs the abort only
+     * after that frame. An ACK left over like that would be taken by the next
+     * command as its own, because `_expectingAck` is a count, not a queue. So
+     * the window settles only once its closing frame has come and no ACK is
+     * outstanding, or {@link SD_ABORT_WAIT_MS} after its last command, whichever
+     * is first.
+     *
+     * **On an abort** (`signal`, or {@link sdAbortTransfer} while the window is
+     * in flight) SD_TRANSFER_ABORT is sent once. Blocks the device had already
+     * sent are still delivered while they come in order and verified. A bad
+     * frame or a gap is not an error, and nothing is asked for again: the
+     * device has stopped. Then:
+     * - with `signal`, it rejects with an `AbortError`;
+     * - through {@link sdAbortTransfer}, it resolves with
+     *   {@link SD_XFER.HOST_ABORT} and the offset after the last block
+     *   delivered. If the device had finished the window first and every
+     *   block of it was delivered, it resolves with that window's own status.
      */
     sdReadFileWindow(path: string, offset: number, windowLen: number, opts?: {
         blockPayloadLen?: number;
@@ -14069,6 +15294,13 @@ declare function nudgeGsrResistance(gsrResistanceKOhms: number, gsrRangeSetting:
  *
  * This value is ORed into the lower 3 bits of ExG config byte index 4.
  *
+ * Not the Java driver's rule, and since 0.5.42 the client no longer uses it
+ * (DEV-1654): it switches at strict `<` thresholds and gives 6 (8 kHz) above
+ * 8 kHz, where `SensorEXG.setExGRateFromFreq` gives 2 (500 Hz). Use
+ * `exgRateSettingFromFreq`, which is that rule. Kept for callers that import it.
+ *
+ * @deprecated Use `exgRateSettingFromFreq`, the Java driver's rule (DEV-1654).
+ *
  * @param samplingRate Shimmer3R sampling rate in Hz (must be ≥ 0).
  * @returns Oversampling ratio index 0–6.
  */
@@ -14151,6 +15383,53 @@ declare function shimmer3FactoryTestTypeInfo(value: number): Shimmer3FactoryTest
  *   one would hang until its timeout with no way to tell it from a dead link.
  */
 declare function requireShimmer3FactoryTestType(value: number): Shimmer3FactoryTestTypeInfo;
+/** A LogAndStream release, as the firmware numbers it. */
+interface FactoryTestFirmware {
+    major: number;
+    minor: number;
+    internal: number;
+}
+/**
+ * The first LogAndStream release that runs each suite (DEV-1637).
+ *
+ * The firmware acknowledges any suite and runs, and reports on, only those
+ * below its `FACTORY_TEST_COUNT` (`Comms/shimmer_bt_uart.c`, ShimBt_processCmd).
+ * MAIN, LEDS and ICS run on every Shimmer3R release and on a Shimmer3 from
+ * v1.00.003. LED_STATES came with log-and-stream-common's `4ba7da8` (DEV-395,
+ * `Test/shimmer_test.h` FACTORY_TEST_LED_STATES): Shimmer3R LogAndStream
+ * v1.00.031 is the first release whose common holds it (v1.00.030's does not),
+ * and Shimmer3 v1.00.005 (v1.00.004's does not). shimmer-host-core applies the
+ * same rule (`runs_factory_test_suite`).
+ */
+declare const SHIMMER3_FACTORY_TEST_MIN_FIRMWARE: Readonly<{
+    shimmer3: {
+        readonly suites: FactoryTestFirmware;
+        readonly ledStates: FactoryTestFirmware;
+    };
+    shimmer3r: {
+        readonly suites: null;
+        readonly ledStates: FactoryTestFirmware;
+    };
+}>;
+/**
+ * Why a sensor's firmware would not run a factory-test suite, or `null` when
+ * it would (DEV-1637).
+ *
+ * The firmware acknowledges a suite it does not have and prints nothing, so a
+ * run would wait out its whole timeout, two minutes for LED_STATES, with no
+ * way to tell it from a dead link. A runner checks this before it sends the
+ * command. A hardware or firmware it does not know is let through: only the
+ * sensor can say.
+ *
+ * @param type the suite (0-3)
+ * @param device the hardware version, and the LogAndStream release; a
+ *   `firmwareId` other than LogAndStream's (3) has no factory test at all
+ */
+declare function shimmer3FactoryTestRefusal(type: number, device: {
+    hardwareVersion: number;
+    firmwareId?: number;
+    firmwareVersion: FactoryTestFirmware;
+}): string | null;
 /** Build the two-byte `SET_FACTORY_TEST` command for a type. */
 declare function buildSetFactoryTestCommand(type: number): Uint8Array;
 /**
@@ -14804,6 +16083,15 @@ declare class Shimmer3Client extends BaseShimmerClient {
      * anything older than LogAndStream 0.5.4.
      */
     private _timeline;
+    /**
+     * Holds a stream's first frames while an estimated anchor settles — the first
+     * half-second after {@link getRtcTime} — and gives them out moved to the
+     * fastest packet's placement (DEV-1646). Every other frame goes straight
+     * through. See {@link SettlingHold}.
+     */
+    /** When each byte in {@link _rxBuf} arrived, so a packet is timed by its arrival. */
+    private readonly _rxArrivals;
+    private _streamHold;
     /** Whether {@link startStreaming} reads the real-world clock first. */
     anchorStreamClock: boolean;
     /** Minimum valid GSR conductance in µS (below this, connectivity = "Disconnected"). */
@@ -14960,7 +16248,9 @@ declare class Shimmer3Client extends BaseShimmerClient {
     private _setSensors;
     /**
      * Set the sampling rate (SET_SAMPLING_RATE_COMMAND). The firmware takes a
-     * 16-bit divisor `floor(32768 / rateHz)`; identical to Shimmer3R.
+     * 16-bit divisor; this writes the one the Java driver writes for the rate
+     * ({@link samplingRateToDivisor}, DEV-1631), so 100 Hz gives 327 and runs
+     * at 100.21 Hz. `appliedHz` is the rate the device will sample at.
      */
     setSamplingRate(rateHz: number): Promise<{
         requestedHz: number;
@@ -15029,11 +16319,17 @@ declare class Shimmer3Client extends BaseShimmerClient {
      * packet timestamp is the low 24 bits of this very value, a Shimmer3 leaves a
      * host to estimate where the counter stood when the reply was composed. This
      * anchors the stream timeline accordingly — `rwc-estimated`, carrying half
-     * the round trip as its uncertainty.
+     * the round trip as its uncertainty. Each stream after it is placed by its
+     * packet with the least delay in the first half-second, so that much of it is
+     * held and given out together (DEV-1646; `ESTIMATE_WINDOW_MS`).
      *
-     * HARDWARE-VERIFY: not run on a real Shimmer3. Until DEV-1135 this client's
-     * framer could not size RWC_RESPONSE, so the call has never completed against
-     * a device.
+     * Run on real Shimmer3s on 1 Dec 2026 (DEV-1646, bench-tools
+     * `shimmer/shimmer3-estimate-anchor.mjs`): B8B6 (RN42 v4.77, LogAndStream
+     * v1.01.014), D1E8 (RN42 v6.15), 67A0 (RN4678 V1.00.5) and A615 (RN4678
+     * V1.23), the last three on v1.01.013, over classic Bluetooth: twelve reads,
+     * and twelve streams placed within their stated uncertainty. Until DEV-1135
+     * this client's framer could not size
+     * RWC_RESPONSE, so the call had never completed against a device before.
      *
      * @throws Error when not connected, while streaming, or when the firmware
      *   does not serve the command.
@@ -15042,6 +16338,18 @@ declare class Shimmer3Client extends BaseShimmerClient {
         ticks: bigint;
         unixMs: number;
     }>;
+    /**
+     * Read the status once a link, after a clock read, if no status has said
+     * yet whether the clock was ever set: a clock never set anchors no stream,
+     * which is then placed on this host's clock (see
+     * `StreamTimeline.setClockSet`). Every status this link reports keeps it
+     * current after that, and a clock write sets it.
+     *
+     * Best-effort: a read that fails leaves it unknown, and the clock read is
+     * used, as it always was. shimmer-host-core reads the status in its
+     * handshake for the same purpose.
+     */
+    private _learnClockSet;
     /**
      * Set the device's real-world clock (SET_RWC) to a Unix millisecond time,
      * encoded as 64-bit little-endian 32768 Hz ticks.
@@ -15143,10 +16451,12 @@ declare class Shimmer3Client extends BaseShimmerClient {
      * active SD recording, and clears the request either way - it is strictly
      * one-shot and never carries into a later disconnect.
      *
-     * Requires firmware with FEATURE_REBOOT_ON_DISCONNECT support; firmware
-     * with SET_FEATURE but not this feature NACKs it. Firmware older than
-     * SET_FEATURE itself ({@link shimmer3SupportsSetFeature}) is not sent it,
-     * and this throws: there the bytes would run as commands and be ACKed.
+     * Needs the release that brought the names record: LogAndStream v1.01.004
+     * on a Shimmer3, v1.01.009 on a Shimmer3R
+     * ({@link shimmer3SupportsRebootOnDisconnect}). On older firmware this
+     * throws without sending anything. Firmware that has SET_FEATURE but not
+     * this feature would NACK it, and firmware older than SET_FEATURE would run
+     * the bytes as commands and ACK them.
      */
     setRebootOnDisconnect(enabled: boolean): Promise<void>;
     /**
@@ -15356,6 +16666,15 @@ declare class Shimmer3Client extends BaseShimmerClient {
      */
     private _drainQuiescent;
     private _parseStream;
+    /**
+     * Give one decoded frame to {@link onStreamFrame}, its wall-clock time moved
+     * by `shiftMs` — non-zero only for a frame held while a Shimmer3's estimated
+     * anchor settled ({@link _streamHold}).
+     *
+     * @returns false when the handler ended the link, so nothing more of it is
+     *   given out.
+     */
+    private _giveStreamFrame;
     /** The calibration state one decoded frame is converted against. */
     private _streamCalibrationState;
     /**
@@ -16513,7 +17832,11 @@ declare const CHANNEL_UNITS: Readonly<{
      * more precision than "local flux" for the result.
      */
     readonly MAG: "local_flux";
-    /** Microtesla. What the Verisense decoders emit for their magnetometer. */
+    /**
+     * Microtesla. What the Verisense LIS2MDL decoder labelled its magnetometer
+     * before SDK 0.5.36; it now emits {@link CHANNEL_UNITS.MAG}, as its values
+     * are in gauss (DEV-1633). Nothing in the SDK emits this now.
+     */
     readonly MICRO_TESLA: "uT";
     /**
      * A-weighted sound pressure level, in decibels: the Shimmer3R sound-level
@@ -16662,6 +17985,86 @@ type DumpCalibrationsByGroup = Partial<Record<InertialGroup, Record<number, Kine
  */
 declare function selectDumpCalibrations(dump: CalibDump, family: ImuFamily): DumpCalibrationsByGroup;
 
+/** Options for {@link SettlingHold}. */
+interface SettlingHoldOptions {
+    /**
+     * The host clock, in the same milliseconds the samples were stamped with.
+     * Default `Date.now`.
+     */
+    now?: () => number;
+    /**
+     * Called with whatever a give-out threw when the window's timer, rather than
+     * a caller, gave the held samples out. A caller's own {@link
+     * SettlingHold.release} and {@link SettlingHold.offer} let it propagate.
+     */
+    onError?: (err: unknown) => void;
+}
+/**
+ * Holds a stream's samples while its estimated anchor settles, then gives them
+ * out together, moved by the difference and in the order they came.
+ *
+ * A Shimmer3's stream is placed on the wall clock by the packet with the least
+ * delay in its first `ESTIMATE_WINDOW_MS` (500 ms) of arrivals, so until that
+ * window has closed every sample's time is the first packet's guess, tens of
+ * milliseconds late (see {@link StreamTimeline}). Giving those samples out as
+ * they come and correcting the rest later would step the stream's wall-clock
+ * time backwards at the half-second mark; this holds them instead, as
+ * shimmer-host-core does. A host notices only that the first half-second of a
+ * Shimmer3 stream after a clock read arrives as one burst, about half a second
+ * late. Every other stream passes straight through.
+ *
+ * Held samples are given out:
+ * - when a sample arrives at or past the window's end, that sample last;
+ * - when the window's end falls due with no sample to close it (a timer);
+ * - when the owner calls {@link release}: before it gives out anything else
+ *   that came in the stream, such as a status or an event record, so their
+ *   order is kept; and when the stream stops or the link is lost.
+ *
+ * @typeParam T What is held — a decoded frame, typically.
+ */
+declare class SettlingHold<T> {
+    private readonly _timeline;
+    private readonly _give;
+    private _held;
+    private _timer;
+    private _releasing;
+    private readonly _now;
+    private readonly _onError;
+    /**
+     * @param _timeline The timeline the samples are stamped by.
+     * @param _give Gives one item out, moved by `shiftMs` (0 for an item that
+     *   was never provisional). Returns false to give out no more — when what it
+     *   called ended the link the items came over — and the rest are dropped,
+     *   as the old link's undecoded bytes are.
+     */
+    constructor(_timeline: StreamTimeline, _give: (item: T, shiftMs: number) => boolean, opts?: SettlingHoldOptions);
+    /** How many items are held. */
+    get size(): number;
+    /**
+     * Pass one stamped item on: given out at once unless its stamp is
+     * {@link StreamStamp.provisional}, in which case it is held until the
+     * timeline is placed.
+     *
+     * @returns false when a give-out asked for no more (see the constructor).
+     */
+    offer(item: T, stamp: Pick<StreamStamp, 'provisional'>): boolean;
+    /**
+     * Give out everything held: the timeline is placed now, by the fastest
+     * packet so far, if its window is still open.
+     *
+     * Safe to call at any time, including from inside a give-out and with
+     * nothing held — then it does nothing, and leaves an open window open.
+     *
+     * @returns false when a give-out asked for no more.
+     */
+    release(): boolean;
+    /** Drop everything held, unseen, and stop the timer. */
+    discard(): void;
+    /** Give the held items out when the window falls due, if nothing does first. */
+    private _arm;
+    private _disarm;
+}
+
 /**
  * Which sensors can be enabled together, which need the expansion rail, and
  * which need a particular board.
@@ -16791,7 +18194,15 @@ interface SensorRuleState {
     expPower?: 0 | 1 | null;
     /** The platform, or `null` when the device has not said. */
     generation?: ShimmerGeneration | null;
-    /** The fitted board's SR id, or `null` when unknown or unreadable. */
+    /**
+     * The fitted board's SR id, or `null` when unknown or unreadable.
+     *
+     * With {@link generation} known, `null` and the blank patterns 0x00 and 0xFF
+     * mean the board's id page was read and holds no board, or could not be
+     * read: nothing that needs a board is fitted, as for the Java driver
+     * (DEV-1637). With the generation unknown as well, `null` means nothing has
+     * been read, and nothing is gated.
+     */
     boardId?: number | null;
 }
 /** One change a rule made, or would make. */
@@ -18264,6 +19675,11 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
     private _syncRxCount;
     private _syncPayloadCount;
     constructor(opts?: VerisenseClientOptions);
+    /**
+     * Whether {@link VERISENSE_DEFAULT_CALIBRATION_WARNING} has been raised on
+     * this connection. Re-armed by every connect.
+     */
+    private _defaultCalibrationWarned;
     protected _log(...args: unknown[]): void;
     get adc(): SensorADC;
     get accel1(): SensorLIS2DW12;
@@ -18637,7 +20053,9 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
      * Read + parse the calibration set, cache it, and push it into the IMU
      * decoders so subsequent samples calibrate from per-device values. Call before
      * a logged-data transfer and/or after connect (no-op on FW that lacks it —
-     * the call rejects and the decoders keep their full-scale fallback).
+     * the call rejects and the decoders keep the firmware's built-in default
+     * calibration, with {@link VERISENSE_DEFAULT_CALIBRATION_WARNING} once per
+     * connection).
      */
     readCalibrationParsed(): Promise<CalibrationSet>;
     /**
@@ -19098,6 +20516,34 @@ interface VerisenseCalibrationSensor {
  */
 declare function getVerisenseCalibrationSensors(revHwMajor?: number, revHwMinor?: number): VerisenseCalibrationSensor[];
 /**
+ * The built-in default calibration of one IMU sensor at one full-scale range:
+ * no offset, the range's sensitivity on every axis, and the alignment the
+ * firmware seeds for that generation (`AsmCalib_seedDefaults`), held as the
+ * matrix `applyImuCalibration` applies. Null for a sensor or range the
+ * generation's catalog does not have.
+ *
+ * The decoders fall back to this when the device's calibration has no block for
+ * the sensor and range (DEV-1633), so a sample decoded with no calibration
+ * read is exactly what the seeded blob would give, and what the Java driver
+ * and shimmer-host-core give with their default calibration: they hold the
+ * inverse of this matrix (`DEFAULT_ALIGNMENT_MATRIX_LIS2DW12`,
+ * `DEFAULT_ALIGNMENT_LSM6DSV_ACCEL_GYRO`, `DEFAULT_ALIGNMENT_LIS2MDL_MAG`) and
+ * apply its inverse.
+ *
+ * @param generation 1 for the 1st-generation catalog (LIS2DW12 + LSM6DS3), 2
+ *   for the 2nd (LSM6DSV + LIS2DW12 + LIS2MDL). The LIS2DW12 is mounted
+ *   differently on each, and only a 1st-generation board records it.
+ */
+declare function defaultVerisenseImuCalibration(sensorId: number, range: number, generation: 1 | 2): ImuCalibration | null;
+/**
+ * Raised once per connection, through `VerisenseClient`'s `onStatus`, when a
+ * sample is calibrated with the built-in defaults because no calibration was
+ * read from the device, or it holds no block for the sensor's range
+ * (DEV-1633). Those defaults changed in SDK 0.5.36: a host that recorded
+ * calibrated values from such a unit before should know.
+ */
+declare const VERISENSE_DEFAULT_CALIBRATION_WARNING: string;
+/**
  * Build the default calibration set for a board (bias=0, default sensitivity,
  * default alignment, ts=0). Host-side mirror of `AsmCalib_seedDefaults`; useful
  * for "reset to defaults" and round-trip tests.
@@ -19496,5 +20942,264 @@ declare function parseShimmerFactoryTestReport(text: string): ShimmerFactoryTest
  */
 declare function shimmerFactoryTestReportToCsvRows(parsed: ShimmerFactoryTestReportParsed, meta?: Record<string, string | number | boolean | null>): string[];
 
-export { ADC_BITS, ADC_VREF_VOLTS, ASM_COMMAND, ASM_PROPERTY, AUDIO_FAULT, AUDIO_FILE, AUDIO_FILE_OPEN_REASON, AUDIO_FINGERPRINT_FILE, AUDIO_GAIN_PRESET, AUDIO_MODE, AUDIO_MODE_BYTE, AUDIO_MODE_OPTIONS, AUDIO_OPCODES, AUDIO_STATE, AUDIO_STATUS_BITS, AUDIO_STATUS_LENGTH, AUDIO_STATUS_VERSION, AudioFileFormatError, BASE_HARDWARE_IDS, BATTERY_DIVIDER_RATIO, BLE_LINK_MIN_FW, BLUETOOTH_MODULE_VERSIONS, BMP581_MIN_FIRMWARE, BRAND_BLE_MAX_CHARS, BRAND_BLE_MAX_CHARS_SHIMMER3, BRAND_BT_CLASSIC_MAX_CHARS, BRAND_PLATFORM, BRAND_RECORD_HOST_OFFSET, BRAND_RECORD_LAYOUT_VER, BRAND_RECORD_MAGIC, BRAND_RECORD_SIZE, BRAND_USB_MANUFACTURER_MAX_CHARS, BRAND_USB_PRODUCT_MAX_CHARS, BT_FEATURE, BUTTON_LOGGING, BUTTON_LOGGING_OPTIONS, BUTTON_LOG_MODE, BUTTON_MODE, BUTTON_MODE_OPTIONS, BYTE_STREAM_LINK, BaseShimmerClient, CALIB_READ_SOURCE, CALIB_SENSOR_ID_BY_GROUP, CHANNEL_FORMATS, CHANNEL_FORMAT_OVERRIDES, CHANNEL_UNITS, CHARGING_STATUS_BYTE, CHOP_FREQUENCY_LABELS, COMPARATOR_THRESHOLD_LABELS, CONSENSYS_UNKNOWN_DEVICE, CONVERSION_MODE_LABELS, CRC_MODE, CalibQuality, CalibSensorId, DATA_RATE_LABELS, DATA_RATE_OPTIONS, DEBUG_COMMAND_ID, DEFAULT_RECONNECT_POLICY, DEFAULT_TRIAL_NAME, DERIVED_GYRO_ON_THE_FLY_CAL, EVENT_CHANNEL, EVENT_CHANNEL_OPCODES, EVENT_CHANNEL_STATUS_LENGTH, EVENT_FILE, EVENT_FILE_OPEN_REASON, EVENT_FRAME_LENGTH, EVENT_INPUT, EVENT_RECORD_FLAG, EVENT_RECORD_TYPE, EVENT_TICKS_PER_SECOND, EXG_ANY_MASK, EXG_BANK_LENGTH, EXG_CHIP1, EXG_CHIP2, EXG_CONFLICTING_SENSORS, EXG_KNOBS, EXG_PRESET_ARRAYS, EXG_REG8_STATUS_INDEX, EXG_REGS_RESPONSE, EXG_REGS_RESPONSE_PAYLOAD_LENGTH, EXG_VREF_VOLTS, EventFileFormatError, ExgKnobError, ExgKnobValueError, ExgRespirationLockedError, FACTORY_TEST_ACK_TIMEOUT_MS, FACTORY_TEST_DRAIN_IDLE_MS, FACTORY_TEST_IDLE_FLOOR_MS, FACTORY_TEST_NACK_MESSAGE, FW_ID$1 as FW_ID, FactoryTestError, GAIN_LABELS, GAIN_OPTIONS, GAIN_VALUES, GET_EXG_REGS_COMMAND, GSR_NAME, GSR_RANGE_NAME, GSR_RESISTANCE_NAME, GYRO_ON_THE_FLY_THRESHOLD_DPS, GyroOnTheFlyCal, IF820_OTA, IF820_OTA_COMMAND, IF820_OTA_DEFAULT_CHUNK_SIZE, IF820_OTA_FAST_CHUNK_SIZE, IF820_OTA_FIRST_WRITE_TIMEOUT_MS, IF820_OTA_MIN_CHUNK_SIZE, IF820_OTA_MIN_SENSOR_FIRMWARE, IF820_OTA_RECONNECT_ATTEMPTS, IF820_OTA_RECONNECT_DELAY_MS, IF820_OTA_RESPONSE_TIMEOUT_MS, IF820_OTA_SAFE_CHUNK_SIZE, IF820_OTA_SERVICE_UUIDS, IF820_OTA_STATUS, IF820_OTA_TRANSIENT_ERROR_REGEX, IF820_OTA_VERIFY_TIMEOUT_MS, INERTIAL_UNITS, INFOMEM_ADDR_FLAT, INFOMEM_ADDR_LEGACY, ANY_VERSION as INFOMEM_ANY_VERSION, BIT_SHIFT as INFOMEM_BIT_SHIFT, FW_ID as INFOMEM_FW_ID, GENERAL_CALIBRATION_LENGTH as INFOMEM_GENERAL_CALIBRATION_LENGTH, HW_ID as INFOMEM_HW_ID, MASK as INFOMEM_MASK, MAX_SYNC_NODES as INFOMEM_MAX_SYNC_NODES, INFOMEM_PAGE_SIZE, INFOMEM_SAMPLING_CLOCK_FREQ, INFOMEM_SIZE, INFOMEM_VALIDITY_BYTES, INPUT_SELECTION_LABELS, INVALID_ZERO_WINDOW_TICKS, If820OtaError, LEAD_OFF_COMPARATOR_OPTIONS, LEAD_OFF_CURRENT_LABELS, LEAD_OFF_CURRENT_OPTIONS, LEAD_OFF_DETECTION_LABELS, LEAD_OFF_DETECTION_OPTIONS, LEAD_OFF_FREQUENCY_LABELS, LIS2DW12_LOW_POWER_MAX_HZ, LIS2DW12_ODR, LOG_TRIGGERS, LOG_TRIGGER_OPTIONS, LSM6DSV_ODR, LogStartRefusedError, LoopbackTransport, MAX_CALIB_DUMP_BYTES, MAX_WINDOW_DIVISOR, NEED_MORE, NEW_IMU_EXP_REV, NORDIC_DFU_BUTTONLESS_WITHOUT_BONDS, NORDIC_DFU_BUTTONLESS_WITH_BONDS, NORDIC_DFU_OP_ENTER_BOOTLOADER, NORDIC_DFU_SERVICE, NUS_RX, NUS_SERVICE, NUS_TX, OPCODES, OP_IDX, ObjectCluster, PACKET_OVERHEAD_RESPONSE_DATA, PACKET_OVERHEAD_RESPONSE_OTHER, POWER_DOWN_LABELS, PRESSURE_CALIBRATION_RESPONSE_MAX_PAYLOAD, PRESSURE_COEFFICIENT_BYTES, PRESSURE_NAME, PRESSURE_SENSOR_ID, PRESSURE_SENSOR_ID_BY_KIND, REFERENCE_ELECTRODE_OPTIONS, REORDER_PERIODS, RESPIRATION_CONTROL_LABELS, RESPIRATION_FREQUENCY_LABELS, RESPIRATION_FREQUENCY_OPTIONS, RESPIRATION_PHASE_32KHZ_LABELS, RESPIRATION_PHASE_64KHZ_LABELS, RESYNC, RLD_REFERENCE_SIGNAL_LABELS, RtcDriftMonitor, SCALAR_CALIBRATORS, SC_CALIB_FORMAT_VERSION, SC_CAL_QUALITY_MASK, SC_CAL_QUALITY_SHIFT, SC_CAL_RANGE_MASK, SC_DATA_LEN_IMU, SC_GLOBAL_HEADER_BYTES, SC_SENSOR, SC_SENSOR_NAMES, SDK_VERSION, SDLOG_CLOCK_FREQ, SDLOG_DATA_TYPE_BYTES, SDLOG_FW_ID, SDLOG_HEADER_LENGTH, SDLOG_HW_ID, SDLOG_SYNC_BLOCK_LENGTH, SDLOG_SYNC_OFFSET_LENGTH, SDLogHeaderBitmask, SD_ATTR_DIR, SD_ATTR_NAME_TRUNCATED, SD_BLOCK_PAYLOAD_DEFAULT, SD_BLOCK_PAYLOAD_MAX, SD_BLOCK_PAYLOAD_MIN, SD_COMPANION_KINDS, SD_DATA_ROOT, SD_MAX_PATH_LEN, SD_STATUS, SD_TRANSFER_MIN_FIRMWARE, SD_TRANSFER_OPCODES, SD_XFER, SENSOR_RULE_CONFLICTS, SERIAL_DFU_EXTENDED_ERROR_NAMES, SERIAL_DFU_OBJECT_TYPE, SERIAL_DFU_OP, SERIAL_DFU_RESULT_NAMES, SET_EXG_REGS_COMMAND, SHIMMER3R_DEFAULTS, SHIMMER3R_FACTORY_TEST_ID_NAMES, SHIMMER3R_INQ_CHANNELS_OFFSET, SHIMMER3R_INQ_NUM_CHANNELS_OFFSET, SHIMMER3R_LINK_CRC_MIN_FIRMWARE, SHIMMER3R_RESPONSE_PAYLOAD_LENGTHS, SHIMMER3R_SR_BOARD_IDS, SHIMMER3R_STATUS_PUSH_BUFFER_FIX_FIRMWARE, SHIMMER3R_TWO_BYTE_STATUS_MIN_FIRMWARE, ACK as SHIMMER3_ACK, SHIMMER3_ADXL371_ACCEL_RANGE_OPTIONS, SHIMMER3_ADXL371_ACCEL_RATE_OPTIONS, SHIMMER3_BMP180_PRESSURE_RESOLUTION_OPTIONS, SHIMMER3_BMP280_PRESSURE_RESOLUTION_OPTIONS, SHIMMER3_BMP390_PRESSURE_OVERSAMPLING_OPTIONS, SHIMMER3_BMP390_PRESSURE_RATE_OPTIONS, SHIMMER3_BMP581_PRESSURE_OVERSAMPLING_OPTIONS, SHIMMER3_BMP581_PRESSURE_RATE_OPTIONS, SHIMMER3_BT_BAUD_RATE_OPTIONS, SHIMMER3_DEFAULTS, SHIMMER3_FACTORY_TEST_TYPE, SHIMMER3_FACTORY_TEST_TYPES, SHIMMER3_GSR_RANGE_CONDUCTANCE_OPTIONS, SHIMMER3_GSR_RANGE_RESISTANCE_OPTIONS, SHIMMER3_INFOMEM_FIELD_GROUPS, SHIMMER3_INFOMEM_FIELD_SCHEMA, SHIMMER3_INQ_CHANNELS_OFFSET, SHIMMER3_INQ_CONFIG_LENGTH, SHIMMER3_INQ_CONFIG_OFFSET, SHIMMER3_INQ_NUM_CHANNELS_OFFSET, SHIMMER3_LIS2DW12_ACCEL_RANGE_OPTIONS, SHIMMER3_LIS2DW12_ACCEL_RATE_HPM_OPTIONS, SHIMMER3_LIS2DW12_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LIS2MDL_MAG_RANGE_OPTIONS, SHIMMER3_LIS2MDL_MAG_RATE_OPTIONS, SHIMMER3_LIS3MDL_ALT_MAG_RANGE_OPTIONS, SHIMMER3_LIS3MDL_ALT_MAG_RATE_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RATE_HR_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LSM303AH_MAG_RANGE_OPTIONS, SHIMMER3_LSM303AH_MAG_RATE_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RATE_HR_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LSM303DLHC_MAG_RANGE_OPTIONS, SHIMMER3_LSM303DLHC_MAG_RATE_OPTIONS, SHIMMER3_LSM6DSV_ACCEL_GYRO_RATE_OPTIONS, SHIMMER3_LSM6DSV_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM6DSV_GYRO_RANGE_OPTIONS, SHIMMER3_MPU9X50_ACCEL_RANGE_OPTIONS, SHIMMER3_MPU9X50_GYRO_RANGE_OPTIONS, SHIMMER3_MPU9X50_MAG_RATE_OPTIONS, NACK as SHIMMER3_NACK, NEED_MORE$1 as SHIMMER3_NEED_MORE, SHIMMER3_OLD_IMU_MAG_FORMATS, SHIMMER3_RESPONSE_PAYLOAD_LENGTHS, RESYNC$1 as SHIMMER3_RESYNC, SHIMMER3_SAMPLING_CLOCK_FREQ, SHIMMER3_SAMPLING_RATES_HZ, SHIMMER3_SENSOR_LABELS, SHIMMER3_SPP_SERIAL_OPTIONS, SHIMMER3_SPP_UUID, SHIMMER3_SR_BOARD_IDS, SHIMMER3_STATUS_PAYLOAD_BYTES, SHIMMER_FACTORY_TEST_CLASSIFIERS, SHIMMER_PLATFORM_NAMES, SHIMMER_SR_BOARD_NAMES, SHIMMER_SR_ID_PAGE_SIZE, SHIMMER_UART_CRC_INIT, SMARTDOCK_BASE_CMD, SMARTDOCK_CONNECTION_TYPE, SMARTDOCK_DEFAULTS, SMARTDOCK_LINE_TERMINATOR, SOUND_LEVEL_CHANNEL_ID, SOUND_LEVEL_COUNTS_PER_DB, SOUND_LEVEL_NAME, SOUND_LEVEL_NO_LEVEL, SOUND_LEVEL_UNIT, SR_BOARD, STALE_KXTC9_DEFAULT_OFFSET, STALE_KXTC9_DEFAULT_SENSITIVITY, STALE_LN_ACCEL_DEFAULT_WARNING, STREAM_MODE, SdLogFormatError, SdTransferError, SensorADC, SensorBase, SensorBitmapShimmer3, SensorLIS2DW12, SensorLSM6DS3, SensorLSM6DSV, SensorMAX32674, SensorMLX90632, SensorPPG, SensorVD6283, Shimmer3Client, Shimmer3RClient, SlipDecoder, SmartDockClient, StreamStatsTracker, StreamTimeline, TEMPERATURE_NAME, TEST_MODE_ID, TEST_SIGNAL_FREQUENCY_LABELS, TICKS_PER_MS, TICKS_PER_SECOND, TIMESTAMP_FIELD, UART_COMPONENT, UART_CONFIG_COMMANDS, UART_DOCK_BAUD_RATE, UART_PACKET_CMD, UART_PACKET_HEADER, UART_PROP, UNIX_TIMESTAMP_NAME, UNKNOWN_CHANNEL_ASSUMED_BYTES, UnknownExgKnobError, VERISENSE_BLE_SCHEDULE_DEFAULTS, VERISENSE_BLE_SCHEDULE_RANGES, VERISENSE_BLE_SYNC_SCHEDULES, VERISENSE_BLUETOOTH_OFF_MIN_FW, VERISENSE_CALIBRATION_MIN_FW, VERISENSE_DEFAULT_PASSKEY_BY_ID, VERISENSE_DFU_BOOTLOADER_NAME_PREFIX, VERISENSE_DFU_BOOTLOADER_NAME_PREFIXES, VERISENSE_DFU_CONNECT_ATTEMPTS, VERISENSE_DFU_FAST_PACKET_DELAY_MS, VERISENSE_DFU_REBOOT_DELAY_MS, VERISENSE_DFU_RELIABLE_PACKET_DELAY_MS, VERISENSE_DFU_RETRY_DELAY_MS, VERISENSE_DFU_ROUTINE_LOG_REGEX, VERISENSE_DFU_SET_MODE_TIMEOUT_MS, VERISENSE_DFU_TRANSIENT_ERROR_REGEX, VERISENSE_HW_MAJOR_FRIENDLY_NAMES, VERISENSE_MAX_PLAUSIBLE_UNIX_SECONDS, VERISENSE_OPERATIONAL_FIELD_FALLBACK_GROUP_ID, VERISENSE_OPERATIONAL_FIELD_GROUPS, VERISENSE_OPERATIONAL_FIELD_GROUP_SENSOR, VERISENSE_OPERATIONAL_FIELD_SCHEMA, VERISENSE_OP_CONFIG_BYTE_SIZE, VERISENSE_SENSOR_ENABLE_FIELDS, VERISENSE_SENSOR_RATE_DEFAULT_GROUPS, VERISENSE_SERIAL_DFU_OBJECT_ATTEMPTS, VERISENSE_SERIAL_DFU_REQUEST_TIMEOUT_MS, VERISENSE_STREAM_CSV_TIME_COLUMNS, VERISENSE_STREAM_SENSOR_LABELS, VERISENSE_USB_DFU_PID, VERISENSE_USB_DFU_PORT_FILTERS, VERISENSE_USB_DFU_REENUMERATION_DELAY_MS, VERISENSE_USB_DFU_VID, VOLTAGE_REFERENCE_LABELS, VerisenseBleDevice, VerisensePpgLedTestError, VerisenseSerialDfu, WIRED_DEFAULTS, NEED_MORE$2 as WIRED_NEED_MORE, RESYNC$2 as WIRED_RESYNC, WebBluetoothTransport, WebSerialTransport, WiredShimmerClient, allowsSingleTouch, appendCrc, applyAudioModeRules, applyButtonLogModeRules, applyDuplicateSuffix, applyExgKnobEdits, applyExgMustBeBits, applyExgPreset, applyImuCalibration, applySensorToggle, applyTcxoRule, asmRtcBytesToUnixSeconds, asmRtcMinutesBytesToUnixSeconds, assertShimmerSrBoardWritable, audioFingerprintRecordTicks, audioGainPresetOf, audioModeOf, audioModeRecordsSpeech, audioSampleTicks, badResponseReason, baseHardwareType, battAdcToVoltage, battVoltageToPercentage, brandNameProblem, buildAbortCmd, buildBaseCommand, buildBlankBrandRecord, buildBrandRecord, buildDefaultVerisenseCalibrationSet, buildDeleteCmd, buildFreeSpaceCmd, buildGetExgRegsCommand, buildHeader, buildListDirCmd, buildMemReadPayload, buildMemWritePayload, buildMessage, buildParsedCsvFileName, buildProductionConfigPayload, buildReadCmd, buildReadPacket, buildSelectSlotCommand, buildSetExgRegsCommand, buildSetFactoryTestCommand, buildShimmer3Schema, buildShimmerSrIdPage, buildStatCmd, buildStreamSchema, buildUartPacket, buildUploadBinaryFileName, buildVerisenseAdvertisedName, buildVerisenseDfuRequestDeviceOptions, buildWritePacket, buttonModeOf, calibSensorIdForGroup, calibTsBytesToUnixSeconds, calibrateExgSample, calibrateGsrChannel, calibrateGsrDataToResistanceFromAmplifierEq, calibrateGsrSample, calibrateShimmer3RAdcChannel, calibrateStreamFrame, calibrateU12AdcValue, calibrateVector3, calibrationBlobCrc, canRecordPressesWith, channelFormatsFor, channelIdToSensorBit, channelLayoutDiffersByGeneration, checkConfigBytesValid, checkImuRateCoversPacketRate, checkSensorRules, checkWrAccelRateCoversPacketRate, classifyBaseResponse, classifyFactoryTestAckPacket, classifyLiteProtocolAck, classifyPpgLedTestFailure, classifyVerisenseDfuError, clearExgResolutionFlags, compareIf820Versions, compareInfoMemExcluding, compareVerisenseFirmwareVersion, compensateBmp180, compensateBmp280, compensateBmp390, compensateBmp581, compensatePressure, computeVerisensePairingPin, consensysBackupSegments, consensysMacFolderName, correctAudioMode, correctButtonLogMode, crc16_ccitt_false, crc32, crcTrailerBytes, createBlankVerisenseOperationalConfig, createCsvRecorder, createCsvTableWriter, createVerisenseStreamRecorder, csvCell, csvRow, decodeButtonLogMode, decodeExgRegisters, decodeExgRegsResponse, decodeSdLogFile, decodeSdLogValue, decodeSdSession, decodeVerisenseBleOptimizationResult, defaultDeviceName, defaultTrialIdentity, defaultVerisensePasskeyForId, deleteDownloadedFromCard, deriveExpPower, deriveLis2dw12AccelRate, deriveLis2dw12ConfigOnEnableChange, deriveLsm6dsvAccelGyroRate, deriveLsm6dsvRateOnEnableChange, deriveShimmer3FirmwareVersionCode, deriveVerisenseMacIdFromName, describeAudioFault, describeAudioMode, describeAudioState, describeButtonLogMode, describeEventRecord, describePlatformSupport, describeSensorRules, describeShimmerHardware, describeVerisenseChargerStatus, detectExgPreset, detectFactoryTestReportFamily, deviceWriteDivergentRanges, divisorToSamplingRate, doesPressToggleLogging, doesUndockStartLogging, downloadCsvBlob, downloadSdTree, drainByteStream, encodeAudioMode, encodeButtonLogMode, encodeExgRegisters, encodeSdPath, enforceVerisenseBluetoothOffFirmwareGuard, enforceVerisenseCommsChannelInterlock, ensureDirectoryPath, enumerateSdTree, evaluateParsedFileSplit, eventChannelBoardSupport, eventFrameLength, eventTicksToUnixMs, exgBanksEqualIgnoringStatus, exgChannelMillivoltFactor, exgConflictingSensors, exgKnobOptions, exgPresetLabel, exgRateSettingFromFreq, exgResolutionFromSensors, expectedVerisenseStreamSensorIds, expectedVerisenseStreamSensorIdsFromConfig, extractBaseLine, factoryTestReportToCsvRows, fatDateTimeToDate, formatByteArrayAsHex, formatByteAsHex, formatPendingEventProperties, formatSchedulerPayloadForLog, formatSdImportStamp, formatShimmerSrBoardName, formatShimmerSrCode, formatStatusPayloadForLog, formatVerisenseChargerStatus, formatVerisenseFirmwareVersion, formatVerisenseHardwareRevision, formatVerisenseUnixAndHuman, fwCompare, generateCalibDump, generateInfoMem, generateKinematicCalibBlock, generationFromHardwareVersion, getDefaultCalibration, getFirstPayloadIndex, getGroupDefaults, getOversamplingRatioADS1292R, getVerisenseCalibrationSensorAvailability, getVerisenseCalibrationSensors, getVerisenseHardwareCapabilities, getVerisenseHardwareFriendlyName, getVerisenseHardwareRevision, getVerisenseHardwareSensorSupport, getVerisenseStreamSensorLabel, getVerisenseStreamingBatteryVoltageMultiplier, getVerisenseSupportedOperationalFieldGroupIds, groupForCalibSensorId, gsrRangeForSample, gyroOnTheFlyWindow, hasSensorBit, hhmmToMinutesSinceMidnight, if820OtaSensorSupport, if820OtaStatusText, inferShimmer3Generation, inferVerisenseChargerChipFamily, inferVerisenseLookupBankCount, infoMemFieldsFor, inquiryNumChannelsOffset, interpretShimmer3InquiryResponse, isAckCommand, isAudioFaultFatal, isBadResponse, isBmp581PresentPerSrNumber, isButtonDisabled, isCrcMode, isDoublePress, isExgRespirationEnabled, isGenerationSensitiveChannel, isGyroOnTheFlyEnabled, isIf820OtaTransientError, isIf820UpdateAvailable, isLoggingDisabled, isNackCommand, isNewImuSensors, isRoutineVerisenseDfuLogMessage, isSafeFirmwareArchiveName, isSameShimmerSrBoard, isSdLoggingFirmware, isShimmerSrBoardAtLeast, isShimmerSrBoardValid, isStaleKxtc9DefaultCalibration, isSupportedEightByteDerivedSensors, isSupportedMpl, isSupportedRtcConfigViaUart, isSupportedSdLogSync, isTtlInputEnabled, isUniformByteArray, isUsbDfuUnsupportedError, isVerisenseBluetoothEnabled, isVerisenseGsrSupportedHardware, isVerisenseLightDarkChannelEnabled, isVerisenseLipoBatteryHardware, isVerisensePpgLedTestError, isVerisenseSecondGenerationHardware, joinAudioMode, joinButtonMode, keepsLinkCrcWhenSensingStops, lis2dw12AccelRateHz, listShimmerSrBoards, localCivilUnixSecondsNow, logTriggersOf, lsm6dsvAccelGyroRateHz, macShortId, makeKinematicCalibration, matrixInverse3x3, matrixMultiply3x3, minutesSinceMidnightToHHMM, msToRtcBytesLE, nearestUserButtonEnable, nextAvailableDuplicateFileName, nextReconnectDelayMs, normalizeBytePayload, normalizeOperationalConfig, nudgeGsrResistance, objectClusterColumns, objectClusterRow, padVerisenseOperationalConfig, parseActiveSlot, parseAudioFingerprintFile, parseAudioFingerprintHeader, parseAudioFingerprintRecord, parseAudioStatus, parseAudioWavHeader, parseBatteryStatus, parseBleLinkDebugPayload, parseBluetoothModuleVersion, parseBmp180Coefficients, parseBmp280Coefficients, parseBmp390Coefficients, parseBrandRecord, parseCalibDump, parseCalibrationBlob, parseDeleteRsp, parseEventChannelStatus, parseEventFile, parseEventFrame, parseEventLogPayload, parseEventRecord, parseExpansionBoard, parseFreeSpaceRsp, parseHeader, parseHexByteString, parseInfoMem, parseKinematicCalibBlock, parseListDirRsp, parseLookupTablePayload, parseMacId, parseMessage, parsePayloadCrcErrorBankIndexes, parsePendingEvents, parsePressureCalibrationResponse, parseProductionConfigPayload, parseProductionConfigPayloadFull, parseRecordBufferDetailsPayload, parseSchedulerDebugPayload, parseSdLogHeader, parseSdSessionName, parseSdTrialFolderName, parseShimmer3DeviceVersionResponse, parseShimmer3FwVersionResponse, parseShimmer3StatusBytes, parseShimmerFactoryTestReport, parseSlotOccupancy, parseSmartDockVersion, parseStatRsp, parseStatusPayload, parseUartPacket, parseVerisenseAdvertisedName, parseVerisenseFactoryTestReport, parseVersionInfo, patchSecureDfuSendOperation, planStreamResume, promiseWithTimeout, readExgField, readExgKnobs, readInfoMemFieldValue, readVerisenseOperationalFieldValue, reconnectDelayMs, recordsAudioFingerprint, recordsButtonPresses, recordsRawAudio, reorderWindowTicks, requireShimmer3FactoryTestType, requiresExpansionPower, resolveChannelFormat, resolveFieldIndex, resolveHardwarePpgSupport, resolveInfoMemLayout, resolveReconnectPolicy, resolveVerisenseSensorRateFieldKey, respirationPhaseOptions, runIf820OtaUpdate, runVerisenseDfuUpdate, samplingRateHzFromDivider, samplingRateToDivisor, sdCompanionKindOf, sdCompanionPathFor, sdCrc16, sdDataPathForCompanion, sdMessageSpan, sdStatusToString, sdXferStatusToString, selectDumpCalibrations, sensorAvailability, sensorConflicts, sensorRuleLabel, sensorRuleMask, serializeCalibrationBlob, setExgFieldPreserving, setVerisenseDfuModeWithRetry, setVerisenseOperationalBitRange, shimmer3ControlMessageLength, shimmer3FactoryTestTypeInfo, shimmer3RMayRecordAudio, shimmer3RRecordsAudio, shimmer3SensorLabel, shimmer3SupportsBatteryRequest, shimmer3SupportsExg, shimmer3SupportsSetFeature, shimmer3SupportsStatusRequest, shimmer3UsesThreeByteTimestamp, shimmer3rControlMessageLength, shimmerFactoryTestReportToCsvRows, shimmerUartCrcByte, shimmerUartCrcCalc, shimmerUartCrcCheck, shouldOverrideCalibration, slipEncode, soundLevelDbA, soundLevelEnabled, soundLevelSupportedByReadback, splitAudioMode, splitButtonMode, startAutoReconnect, statusPayloadBytesFor, summariseExgBanks, summariseExgCalibration, supportsVerisenseBluetoothOff, supportsVerisenseCalibration, supportsVerisenseMagnetometer, transportAdvice, transportAvailability, tryExtractSdMessage, twoByteCrcOverrunsStatusPush, unixSecondsToAsmRtcBytes, unixSecondsToCalibTsBytes, updateExgSetting, updateVerisenseDfuImageWithRetry, utcToLocalCivilMillis, verifyCrc, verisenseDeviceFileTag, verisenseDfuAttemptLabel, verisenseFactoryTestReportToCsvRows, verisenseStreamCsvKey, verisenseStreamCsvLayout, whenIf820OtaDeviceIdle, wiredPacketLength, withPressRecording, withSoundLevel, withoutPressRecording, writeInfoMemFieldValue, writeVerisenseOperationalFieldValue };
-export type { ADCBatterySample, ADCGSRSample, ADCPayloadSample, AckVerdict, ActivityAtDrop, ApplicableExgPreset, AsmCommand, AsmProperty, AudioFileIdentity, AudioFingerprintChunk, AudioFingerprintFile, AudioFingerprintHeader, AudioFingerprintRecord, AudioModeParts, AudioStatus, AudioWavHeader, AutoReconnectAbandonReason, AutoReconnectAbandoned, AutoReconnectAttempt, AutoReconnectFailure, AutoReconnectHandle, AutoReconnectOptions, AutoReconnectOutcome, AutoReconnectResult, AutoReconnectTimers, Availability, BleLinkAutoOptimizeOptions, BleLinkAutoOptimizeResult, BleLinkAutoOptimizeSample, BleLinkAutoOptimizeStopReason, BleThroughputTestOptions, BleThroughputTestResult, BluetoothModuleFamily, BluetoothModuleVersion, BluetoothModuleVersionEntry, Bmp180Coefficients, Bmp280Coefficients, Bmp390Coefficients, Bmp581DetectionContext, BrandRecord, BrandRecordFields, BuildStreamSchemaOptions, ButtonLogModeBehaviour, ButtonLogModeSettings, ButtonLogging, ButtonMode, ButtonModeParts, CalibDump, CalibDumpRecord, CalibDumpVersion, CalibReadSource, CalibratedGsr, CalibrationBlock, CalibrationBlockInput, CalibrationSet, CalibrationSetInput, ChannelFormat, ChannelUnit, ChargingStatus, CompensatedPressure, CrcMode, CsvByteSink, CsvDownload, CsvFileResult, CsvRecorder, CsvRecorderColumn, CsvRecorderFrame, CsvRecorderLog, CsvRecorderOptions, CsvTableWriter, CsvTableWriterOptions, Cyw20820VersionDetails, DebugCommandId, DecodedExgRegisters, DeviceKind, DeviceMode, DeviceWriteDivergentRanges, DiscoveredDevice, DownloadSdTreeOptions, DrainOptions, DrainResult, DrainVerdict, DropReason, DumpCalibrationsByGroup, EvaluateParsedSplitInput, EventChannelBoardSupport, EventChannelStatus, EventFile, EventFileHeader, EventRecord, ExgApplyInput, ExgApplyResult, ExgBanks, ExgCalibrationSource, ExgCalibrationSummary, ExgChannelSettings, ExgChipIndex, ExgFieldName, ExgFieldValue, ExgGainValue, ExgKnobEdit, ExgKnobField, ExgKnobOption, ExgLeadOffSettings, ExgPreset, ExgResolution, ExgRespirationSettings, ExgRldSettings, ExgSampleResolution, ExgStatusBits, ExgTestSignalSettings, ExpansionBoardInfo, FactoryTestClassifier, FactoryTestFailureReason, FactoryTestGrammar, FactoryTestLineContext, FactoryTestLineRule, FactoryTestMetricValue, FactoryTestOverall, FactoryTestReportFamily, FactoryTestReportParsedBase, FactoryTestResult, FactoryTestRunOptions, FactoryTestState, FactoryTestVerdict, FieldKind, GenerateInfoMemOptions, GroupDefaults, GyroOnTheFlyInfo, IShimmerClient, If820OtaCharacteristicLike, If820OtaDeviceLike, If820OtaGattServerLike, If820OtaOptions, If820OtaProgress, If820OtaResult, If820OtaSensorIdentity, If820OtaSensorSupport, If820OtaServiceLike, ImuCalibration, ImuFamily, ImuRateCoverage, InertialCalibration, InertialGroup, InfoMemCalibrationBlocks, InfoMemContext, InfoMemDeviceConfig, InfoMemFieldDefinition, InfoMemFieldGroup, InfoMemFieldKind, InfoMemFieldOption, InfoMemFieldSubgroup, InfoMemImuConfig, InfoMemLayout, InfoMemSdConfig, KinematicCalibration, LIS2DW12Sample, LSM6DS3Sample, LSM6DSVSample, Lis2dw12AccelDefaults, LogTriggers, LoopbackTransportOptions, LoopbackWrite, MAX32674Sample, MLX90632Sample, MessageLengthFn, NavigatorLike, ObjectClusterColumn, ObjectClusterColumnOptions, OpIdx, Opcode, PPGChannelSample, PPGSample, ParseKinematicOptions, ParsedSplitReason, PendingEventPropertyLabel, PlatformSupport, PressureCalibration, PressureCoefficients, PressureSensorKind, ProductionConfig, ProductionConfigBuildOptions, ProductionConfigFull, ReconnectPolicy, RtcDriftMonitorOptions, RtcDriftSample, RtcDriftSampleEvent, RtcDriftSampleInput, RunHardwareTestReportOptions, SdCardSpace, SdCompanionKind, SdDataFrame, SdDestinationLayout, SdDirEntry, SdExtractResult, SdFileStat, SdListDirPage, SdLogCalibrationBytes, SdLogChannel, SdLogChannelCalibrationInfo, SdLogChannelSpec, SdLogDataType, SdLogDecodeOptions, SdLogDecodeResult, SdLogExpansionBoard, SdLogFormatErrorCode, SdLogHeader, SdLogImuRanges, SdLogPressureSensor, SdLogRecord, SdMessage, SdOneShotResponse, SdRemoteFile, SdRemoteTree, SdStatusFrame, SdTransferProgress, SdTransferSummary, SecureDfuLike, SensorAvailability, SensorBitmapShimmer3Key, SensorField, SensorGate, SensorMap, SensorRuleChange, SensorRuleCheck, SensorRuleDescription, SensorRuleKey, SensorRuleState, SensorRuleViolation, SensorStreamStats, SensorToggleResult, SerialDfuTransportLike, Shimmer3ChannelField, Shimmer3ClientOptions, Shimmer3DeviceStatus, Shimmer3DeviceVersion, Shimmer3FactoryTestType, Shimmer3FactoryTestTypeInfo, Shimmer3FwVersion, Shimmer3Generation, Shimmer3InquiryResult, Shimmer3RClientOptions, Shimmer3RFramingOptions, Shimmer3SensorLabel, Shimmer3SensorOption, Shimmer3StreamSchema, ShimmerClientOptions, ShimmerFactoryTestIoStatus, ShimmerFactoryTestMcuInfo, ShimmerFactoryTestModelInfo, ShimmerFactoryTestReportFamily, ShimmerFactoryTestReportParsed, ShimmerGeneration, ShimmerHardwareDescription, ShimmerSrBoard, ShimmerSrBoardChoice, ShimmerTransport, ShimmerTransportKind, SlotOccupancy, SmartDockActiveSlot, SmartDockClientOptions, SmartDockConnectionType, SmartDockHardwareType, SmartDockInfo, SmartDockResponseKind, SmartDockVersionInfo, StreamCalibrationInfo, StreamCalibrationSource, StreamCalibrationState, StreamContribution, StreamLossStats, StreamPacket, StreamResumeAction, StreamSchemaBase, StreamSchemaField, StreamStamp, StreamStatsSnapshot, StreamTimelineOptions, TestModeId, ThroughputTestOptions, ThroughputTestResult, TimelineSource, TimelineState, TimestampBits, TimestampFmt, TransferLoggedDataOptions, TransferLoggedDataResult, TransportCapabilities, TransportKind, TransportNeed, TransportScanner, TransportWriteOptions, UartComponent, UartComponentProperty, UartPacketCmd, UartPermission, UartRxPacket, Unsubscribe, VD6283Sample, VerisenseAdvertisedNameParts, VerisenseBleLinkDebugPayload, VerisenseBleOptimizationResult, VerisenseBleSyncSchedule, VerisenseCalibrationAvailability, VerisenseCalibrationRange, VerisenseCalibrationSensor, VerisenseChargerChipFamily, VerisenseClientOptions, VerisenseCommandResponse, VerisenseConnectRetryInfo, VerisenseConnectWithRetryOptions, VerisenseDfuErrorCategory, VerisenseDfuErrorInfo, VerisenseDfuFlowOptions, VerisenseDfuImage, VerisenseDfuPackage, VerisenseDfuRetryInfo, VerisenseEventLogEntry, VerisenseFactoryTestMcuInfo, VerisenseFactoryTestMetricValue, VerisenseFactoryTestModelInfo, VerisenseFactoryTestOverall, VerisenseFactoryTestReportParsed, VerisenseFactoryTestResult, VerisenseFactoryTestVerdict, VerisenseFirmwareVersion, VerisenseHardwareCapabilities, VerisenseHardwareRevision, VerisenseHardwareRevisionSource, VerisenseHardwareSensorSupport, VerisenseImuGeneration, VerisenseLookupTableEntry, VerisenseLookupTablePayload, VerisenseMessage, VerisenseOperationalField, VerisenseOperationalFieldDefinition, VerisenseOperationalFieldGroupDefinition, VerisenseOperationalFieldKind, VerisenseOperationalFieldOption, VerisenseOperationalSensorEnableField, VerisensePpgLedTestFailureReason, VerisenseRecordBufferDetails, VerisenseSchedulerDebugPayload, VerisenseSchedulerDebugPayloadForLog, VerisenseSensorRateDefaultField, VerisenseSensorRateDefaultGroup, VerisenseSerialDfuOptions, VerisenseSerialDfuProgress, VerisenseStatusPayload, VerisenseStatusPayloadForLog, VerisenseStreamCsvColumn, VerisenseStreamCsvFile, VerisenseStreamCsvLayout, VerisenseStreamFileProgress, VerisenseStreamFileResult, VerisenseStreamRecorder, VerisenseStreamRecorderOptions, VerisenseStreamRecordingResult, VerisenseStreamSensorEnables, VerisenseUnixAndHumanTimestamp, WebBluetoothTransportOptions, WebSerialTransportOptions, WiredBatteryStatus, WiredIdentity, WiredShimmerClientOptions, WiredVersionInfo, WrAccelRateCoverage };
+/**
+ * PPK2 codec — pure, transport-free logic for the Nordic Power Profiler Kit II:
+ * source-voltage command encoding, GET_META_DATA response parsing, and the
+ * streaming sample decoder (raw 4-byte words -> calibrated microamps).
+ *
+ * Faithful TypeScript port of the `ppk2_api` Python reference implementation
+ * (`ppk2_api.py`), including its calibration polynomial and the rolling-average
+ * spike filter applied around measurement-range transitions. Unit tests compare
+ * this module's output against fixtures generated by the Python original.
+ */
+/** Per-range calibration table (5 measurement ranges, index 0-4). */
+type Ppk2RangeTable = [number, number, number, number, number];
+/** Calibration modifiers reported by the PPK2 metadata blob. */
+interface Ppk2Modifiers {
+    /** "Calibrated" flag as reported by the device (string, e.g. "0"/"1"), or null. */
+    calibrated: string | null;
+    /** Hardware revision string, or null. */
+    hw: string | null;
+    /** "IA" metadata value, or null. */
+    ia: string | null;
+    r: Ppk2RangeTable;
+    gs: Ppk2RangeTable;
+    gi: Ppk2RangeTable;
+    o: Ppk2RangeTable;
+    s: Ppk2RangeTable;
+    i: Ppk2RangeTable;
+    ug: Ppk2RangeTable;
+}
+/** Fallback modifiers for an uncalibrated device (matches ppk2_api defaults). */
+declare const DEFAULT_PPK2_MODIFIERS: Readonly<Ppk2Modifiers>;
+declare function clonePpk2Modifiers(m: Readonly<Ppk2Modifiers>): Ppk2Modifiers;
+/** Clamp a requested source/input voltage to the regulator's supported span. */
+declare function clampSourceVoltageMv(mV: number): number;
+/**
+ * Encode a source voltage as the two REGULATOR_SET argument bytes.
+ * 800 mV (the minimum) encodes as [3, 32]; values scale linearly from there.
+ */
+declare function convertSourceVoltage(mV: number): [number, number];
+/**
+ * Parse the ASCII GET_META_DATA response ("Key: value" lines terminated by
+ * "END") into a modifiers table, starting from the uncalibrated defaults.
+ *
+ * Quirk preserved from ppk2_api: an `R<n>` value of exactly 0 is ignored
+ * (some PPK2 units report broken zero calibration for R) so the default
+ * resistor value survives. Divergence from Python: a malformed line is
+ * skipped instead of aborting the whole parse.
+ */
+declare function parsePpk2Metadata(text: string): Ppk2Modifiers;
+/** One decoded batch of measurement samples. */
+interface Ppk2SampleBatch {
+    /** Calibrated current samples in microamps. */
+    microAmps: Float64Array;
+    /** Digital logic-port byte per sample (bits 24-31 of the raw word). */
+    logic: Uint8Array;
+}
+/**
+ * Streaming decoder for the PPK2 measurement stream.
+ *
+ * Feed it arbitrary chunks of the serial byte stream; it decodes every
+ * complete 4-byte little-endian word into a calibrated microamp value and
+ * carries any trailing partial word over to the next feed() call. Output is
+ * invariant to how the stream is split into chunks.
+ *
+ * Deliberate divergence from the Python reference: ppk2_api's get_samples()
+ * zero-pads and decodes a leading partial word when fewer than 4 bytes are
+ * available; this port only ever decodes complete words.
+ */
+declare class Ppk2SampleDecoder {
+    private modifiers;
+    private sourceVoltageMv;
+    private remainder;
+    private rollingAvg;
+    private rollingAvg4;
+    private prevRange;
+    private consecutiveRangeSamples;
+    private afterSpike;
+    constructor(modifiers: Readonly<Ppk2Modifiers>, sourceVoltageMv: number);
+    setModifiers(modifiers: Readonly<Ppk2Modifiers>): void;
+    setSourceVoltage(mV: number): void;
+    /** Clear the partial-word remainder and all spike-filter state. */
+    reset(): void;
+    /** Decode a chunk of the serial stream into calibrated samples. */
+    feed(chunk: Uint8Array): Ppk2SampleBatch;
+    /**
+     * Calibration polynomial + spike filter, ported verbatim from
+     * ppk2_api.get_adc_result. Returns amps (not microamps).
+     */
+    private calibrate;
+}
+/** Incremental mean/min/max over a stream of sample batches. Bounded memory. */
+declare class RunningStats {
+    count: number;
+    min: number;
+    max: number;
+    private sum;
+    add(samples: ArrayLike<number>): void;
+    get mean(): number;
+    reset(): void;
+}
+/** One downsampled bin. */
+interface MinMaxBin {
+    min: number;
+    max: number;
+    mean: number;
+}
+/**
+ * Peak-preserving downsampler: folds a 100 kS/s stream into fixed-size bins
+ * of {min, max, mean}, optionally keeping only the most recent `maxBins`
+ * (ring buffer) so live-view memory stays bounded.
+ */
+declare class MinMaxDownsampler {
+    readonly binSize: number;
+    private readonly maxBins;
+    private bins;
+    private head;
+    private curCount;
+    private curSum;
+    private curMin;
+    private curMax;
+    private total;
+    constructor(binSize: number, maxBins?: number);
+    /** Total number of samples pushed (including those in the partial bin). */
+    get totalSamples(): number;
+    get binCount(): number;
+    push(samples: ArrayLike<number>): void;
+    private commitBin;
+    /** Completed bins in chronological order (excludes the partial bin). */
+    snapshot(): MinMaxBin[];
+    reset(): void;
+}
+
+/**
+ * Nordic Power Profiler Kit II (PPK2) Web Serial driver.
+ *
+ * The PPK2 is used as a battery substitute (source-meter mode) and/or an
+ * inline ammeter, streaming calibrated current samples at 100 kS/s. This
+ * driver owns a single continuous read loop and routes incoming bytes by
+ * phase: the ASCII metadata blob after GET_META_DATA, the binary sample
+ * stream between AVERAGE_START/AVERAGE_STOP, and discard otherwise (the
+ * device sends nothing else; all remaining commands are fire-and-forget).
+ *
+ * The driver keeps no sample history — `onSamples` delivers calibrated
+ * microamp batches and bounded aggregation (RunningStats/MinMaxDownsampler)
+ * is the caller's job. Keep the callback cheap: at 100 kS/s (400 KB/s) any
+ * per-chunk rendering must be deferred (e.g. requestAnimationFrame).
+ */
+
+interface Ppk2Options {
+    /** Calibrated sample batches while measuring. Must be cheap — no rendering. */
+    onSamples?: (batch: Ppk2SampleBatch) => void;
+    /** Fired when the link drops unexpectedly (e.g. USB cable pulled). */
+    onDisconnected?: () => void;
+    onError?: (error: Error) => void;
+}
+declare class Ppk2 {
+    /** Web Serial picker filter matching the PPK2's USB identity. */
+    static readonly USB_FILTER: SerialPortFilter;
+    private readonly opts;
+    private port;
+    private abortCtrl;
+    private reader;
+    private readLoopTask;
+    private phase;
+    private metaDecoder;
+    private metaText;
+    private metaWaiter;
+    private decoder;
+    private _modifiers;
+    private _currentVddMv;
+    private _measuring;
+    private _dutPowerOn;
+    constructor(opts?: Ppk2Options);
+    get isConnected(): boolean;
+    get isMeasuring(): boolean;
+    get isDutPowerOn(): boolean;
+    /** Calibration modifiers read during connect(), or null before then. */
+    get modifiers(): Ppk2Modifiers | null;
+    get currentVddMv(): number | null;
+    /**
+     * Open the PPK2 serial port (browser picker filtered to the PPK2 USB IDs
+     * unless a port is supplied) and read the device's calibration metadata.
+     */
+    connect(opts?: {
+        port?: SerialPort | null;
+    }): Promise<void>;
+    /**
+     * Best-effort teardown: stop measuring, remove DUT power, then close the
+     * port. Idempotent; write failures are swallowed (the device may already
+     * be gone).
+     */
+    disconnect(): Promise<void>;
+    /** Request + parse the calibration metadata blob (retries once on timeout). */
+    getMetadata(): Promise<Ppk2Modifiers>;
+    /** Source-meter mode: the PPK2 supplies power to the DUT and measures it. */
+    useSourceMeter(): Promise<void>;
+    /** Ampere-meter mode: the PPK2 measures current from an external supply. */
+    useAmpereMeter(): Promise<void>;
+    /** Set the source (or expected input) voltage; required before measuring. */
+    setSourceVoltage(mV: number): Promise<void>;
+    toggleDutPower(on: boolean): Promise<void>;
+    /** Start the continuous 100 kS/s measurement stream. */
+    startMeasuring(): Promise<void>;
+    /** Stop the measurement stream; straggler bytes are discarded. */
+    stopMeasuring(): Promise<void>;
+    private requestMetadataOnce;
+    private settleMetaWaiter;
+    private write;
+    private startReadLoop;
+    private handleChunk;
+    /** Abort the reader and close the port; safe to call multiple times. */
+    private teardownLink;
+}
+
+/**
+ * Nordic Power Profiler Kit II (PPK2) — USB serial protocol constants.
+ *
+ * The PPK2 enumerates as a USB CDC ACM serial device (Nordic Semiconductor
+ * VID 0x1915, PID 0xC00A). Commands are raw byte sequences with no framing;
+ * the device only ever transmits (a) an ASCII metadata blob in response to
+ * GET_META_DATA and (b) a continuous stream of 4-byte little-endian sample
+ * words between AVERAGE_START and AVERAGE_STOP.
+ *
+ * Ported from the reference implementation `ppk2_api` (Python), which itself
+ * mirrors Nordic's pc-nrfconnect-ppk application.
+ */
+declare const PPK2_USB_VENDOR_ID = 6421;
+declare const PPK2_USB_PRODUCT_ID = 49162;
+/** CDC ACM — the baud rate is nominal, any value works. */
+declare const PPK2_BAUD_RATE = 9600;
+/** Fixed hardware sampling rate of the current-measurement stream. */
+declare const PPK2_SAMPLES_PER_SECOND = 100000;
+/** Serial command opcodes. */
+declare const PPK2_CMD: Readonly<{
+    readonly NO_OP: 0;
+    readonly TRIGGER_SET: 1;
+    readonly AVG_NUM_SET: 2;
+    readonly TRIGGER_WINDOW_SET: 3;
+    readonly TRIGGER_INTERVAL_SET: 4;
+    readonly TRIGGER_SINGLE_SET: 5;
+    readonly AVERAGE_START: 6;
+    readonly AVERAGE_STOP: 7;
+    readonly RANGE_SET: 8;
+    readonly LCD_SET: 9;
+    readonly TRIGGER_STOP: 10;
+    readonly DEVICE_RUNNING_SET: 12;
+    readonly REGULATOR_SET: 13;
+    readonly SWITCH_POINT_DOWN: 14;
+    readonly SWITCH_POINT_UP: 15;
+    /** Shared opcode: [0x11, 0x01] = ampere meter, [0x11, 0x02] = source meter. */
+    readonly SET_POWER_MODE: 17;
+    readonly RES_USER_SET: 18;
+    readonly SPIKE_FILTERING_ON: 21;
+    readonly SPIKE_FILTERING_OFF: 22;
+    readonly GET_META_DATA: 25;
+    readonly RESET: 32;
+    readonly SET_USER_GAINS: 37;
+}>;
+type Ppk2Command = (typeof PPK2_CMD)[keyof typeof PPK2_CMD];
+
+export { ADC_BITS, ADC_VREF_VOLTS, ASM_COMMAND, ASM_PROPERTY, AUDIO_FAULT, AUDIO_FILE, AUDIO_FILE_OPEN_REASON, AUDIO_FINGERPRINT_FILE, AUDIO_GAIN_PRESET, AUDIO_MODE, AUDIO_MODE_BYTE, AUDIO_MODE_OPTIONS, AUDIO_OPCODES, AUDIO_STATE, AUDIO_STATUS_BITS, AUDIO_STATUS_LENGTH, AUDIO_STATUS_VERSION, AudioFileFormatError, BASE_HARDWARE_IDS, BATTERY_DIVIDER_RATIO, BLE_LINK_MIN_FW, BLUETOOTH_MODULE_VERSIONS, BMP581_MIN_FIRMWARE, BRAND_BLE_MAX_CHARS, BRAND_BLE_MAX_CHARS_SHIMMER3, BRAND_BT_CLASSIC_MAX_CHARS, BRAND_PLATFORM, BRAND_RECORD_HOST_OFFSET, BRAND_RECORD_LAYOUT_VER, BRAND_RECORD_MAGIC, BRAND_RECORD_SIZE, BRAND_USB_MANUFACTURER_MAX_CHARS, BRAND_USB_PRODUCT_MAX_CHARS, BT_FEATURE, BUTTON_LOGGING, BUTTON_LOGGING_OPTIONS, BUTTON_LOG_MODE, BUTTON_MODE, BUTTON_MODE_OPTIONS, BYTE_STREAM_LINK, BaseShimmerClient, CALIB_READ_SOURCE, CALIB_SENSOR_ID_BY_GROUP, CHANNEL_FORMATS, CHANNEL_FORMAT_OVERRIDES, CHANNEL_UNITS, CHARGING_STATUS_BYTE, CHOP_FREQUENCY_LABELS, COMPARATOR_THRESHOLD_LABELS, CONSENSYS_UNKNOWN_DEVICE, CONVERSION_MODE_LABELS, CRC_MODE, CalibQuality, CalibSensorId, DATA_RATE_LABELS, DATA_RATE_OPTIONS, DEBUG_COMMAND_ID, DEFAULT_PPK2_MODIFIERS, DEFAULT_RECONNECT_POLICY, DEFAULT_TRIAL_NAME, DERIVED_GYRO_ON_THE_FLY_CAL, ESTIMATE_WINDOW_MS, EVENT_CHANNEL, EVENT_CHANNEL_OPCODES, EVENT_CHANNEL_STATUS_LENGTH, EVENT_FILE, EVENT_FILE_OPEN_REASON, EVENT_FRAME_LENGTH, EVENT_INPUT, EVENT_RECORD_FLAG, EVENT_RECORD_TYPE, EVENT_TICKS_PER_SECOND, EXG_ANY_MASK, EXG_BANK_LENGTH, EXG_CHIP1, EXG_CHIP2, EXG_CONFLICTING_SENSORS, EXG_KNOBS, EXG_PRESET_ARRAYS, EXG_REG8_STATUS_INDEX, EXG_REGS_RESPONSE, EXG_REGS_RESPONSE_PAYLOAD_LENGTH, EXG_VREF_VOLTS, EventFileFormatError, ExgKnobError, ExgKnobValueError, ExgRespirationLockedError, FACTORY_TEST_ACK_TIMEOUT_MS, FACTORY_TEST_DRAIN_IDLE_MS, FACTORY_TEST_IDLE_FLOOR_MS, FACTORY_TEST_NACK_MESSAGE, FTDI_USB_VENDOR_ID, FW_ID$1 as FW_ID, FactoryTestError, GAIN_LABELS, GAIN_OPTIONS, GAIN_VALUES, GET_EXG_REGS_COMMAND, GSR_NAME, GSR_RANGE_NAME, GSR_RESISTANCE_NAME, GYRO_ON_THE_FLY_THRESHOLD_DPS, GyroOnTheFlyCal, IF820_OTA, IF820_OTA_COMMAND, IF820_OTA_DEFAULT_CHUNK_SIZE, IF820_OTA_FAST_CHUNK_SIZE, IF820_OTA_FIRST_WRITE_TIMEOUT_MS, IF820_OTA_MIN_CHUNK_SIZE, IF820_OTA_MIN_SENSOR_FIRMWARE, IF820_OTA_RECONNECT_ATTEMPTS, IF820_OTA_RECONNECT_DELAY_MS, IF820_OTA_RESPONSE_TIMEOUT_MS, IF820_OTA_SAFE_CHUNK_SIZE, IF820_OTA_SERVICE_UUIDS, IF820_OTA_STATUS, IF820_OTA_TRANSIENT_ERROR_REGEX, IF820_OTA_VERIFY_TIMEOUT_MS, INERTIAL_UNITS, INFOMEM_ADDR_FLAT, INFOMEM_ADDR_LEGACY, ANY_VERSION as INFOMEM_ANY_VERSION, BIT_SHIFT as INFOMEM_BIT_SHIFT, FW_ID as INFOMEM_FW_ID, GENERAL_CALIBRATION_LENGTH as INFOMEM_GENERAL_CALIBRATION_LENGTH, HW_ID as INFOMEM_HW_ID, MASK as INFOMEM_MASK, MAX_SYNC_NODES as INFOMEM_MAX_SYNC_NODES, INFOMEM_PAGE_SIZE, INFOMEM_SAMPLING_CLOCK_FREQ, INFOMEM_SIZE, INFOMEM_VALIDITY_BYTES, INPUT_SELECTION_LABELS, INVALID_ZERO_WINDOW_TICKS, If820OtaError, LEAD_OFF_COMPARATOR_OPTIONS, LEAD_OFF_CURRENT_LABELS, LEAD_OFF_CURRENT_OPTIONS, LEAD_OFF_DETECTION_LABELS, LEAD_OFF_DETECTION_OPTIONS, LEAD_OFF_FREQUENCY_LABELS, LIS2DW12_LOW_POWER_MAX_HZ, LIS2DW12_ODR, LOG_TRIGGERS, LOG_TRIGGER_OPTIONS, LSM6DSV_ODR, LogStartRefusedError, LoopbackTransport, MAX32674_TENTHS_PER_UNIT, MAX_CALIB_DUMP_BYTES, MAX_WINDOW_DIVISOR, MPU9X50_RATE_LOW_POWER, MinMaxDownsampler, NEED_MORE, NEW_IMU_EXP_REV, NORDIC_DFU_BUTTONLESS_WITHOUT_BONDS, NORDIC_DFU_BUTTONLESS_WITH_BONDS, NORDIC_DFU_OP_ENTER_BOOTLOADER, NORDIC_DFU_SERVICE, NUS_RX, NUS_SERVICE, NUS_TX, OPCODES, OP_IDX, ObjectCluster, PACKET_OVERHEAD_RESPONSE_DATA, PACKET_OVERHEAD_RESPONSE_OTHER, POWER_DOWN_LABELS, PPK2_BAUD_RATE, PPK2_CMD, PPK2_SAMPLES_PER_SECOND, PPK2_USB_PRODUCT_ID, PPK2_USB_VENDOR_ID, PRESSURE_CALIBRATION_RESPONSE_MAX_PAYLOAD, PRESSURE_COEFFICIENT_BYTES, PRESSURE_NAME, PRESSURE_SENSOR_ID, PRESSURE_SENSOR_ID_BY_KIND, Ppk2, Ppk2SampleDecoder, REFERENCE_ELECTRODE_OPTIONS, REFERENCE_ELECTRODE_OPTIONS_BY_MODE, REORDER_PERIODS, RESPIRATION_CONTROL_LABELS, RESPIRATION_FREQUENCY_LABELS, RESPIRATION_FREQUENCY_OPTIONS, RESPIRATION_PHASE_32KHZ_LABELS, RESPIRATION_PHASE_64KHZ_LABELS, RESYNC, RLD_REFERENCE_SIGNAL_LABELS, RtcDriftMonitor, RunningStats, SCALAR_CALIBRATORS, SC_CALIB_FORMAT_VERSION, SC_CAL_QUALITY_MASK, SC_CAL_QUALITY_SHIFT, SC_CAL_RANGE_MASK, SC_DATA_LEN_IMU, SC_GLOBAL_HEADER_BYTES, SC_SENSOR, SC_SENSOR_NAMES, SDK_VERSION, SDLOG_CLOCK_FREQ, SDLOG_DATA_TYPE_BYTES, SDLOG_FW_ID, SDLOG_HEADER_LENGTH, SDLOG_HW_ID, SDLOG_SYNC_BLOCK_LENGTH, SDLOG_SYNC_OFFSET_LENGTH, SDLogHeaderBitmask, SD_ABORT_WAIT_MS, SD_ATTR_DIR, SD_ATTR_NAME_TRUNCATED, SD_BLOCK_PAYLOAD_DEFAULT, SD_BLOCK_PAYLOAD_MAX, SD_BLOCK_PAYLOAD_MIN, SD_COMPANION_KINDS, SD_DATA_ROOT, SD_MAX_PATH_LEN, SD_STATUS, SD_TRANSFER_MIN_FIRMWARE, SD_TRANSFER_OPCODES, SD_XFER, SENSOR_RULE_CONFLICTS, SERIAL_DFU_EXTENDED_ERROR_NAMES, SERIAL_DFU_OBJECT_TYPE, SERIAL_DFU_OP, SERIAL_DFU_RESULT_NAMES, SET_EXG_REGS_COMMAND, SHIMMER3R_DEFAULTS, SHIMMER3R_FACTORY_TEST_ID_NAMES, SHIMMER3R_INQ_CHANNELS_OFFSET, SHIMMER3R_INQ_NUM_CHANNELS_OFFSET, SHIMMER3R_LINK_CRC_MIN_FIRMWARE, SHIMMER3R_RESPONSE_PAYLOAD_LENGTHS, SHIMMER3R_SR_BOARD_IDS, SHIMMER3R_STATUS_PUSH_BUFFER_FIX_FIRMWARE, SHIMMER3R_TWO_BYTE_STATUS_MIN_FIRMWARE, ACK as SHIMMER3_ACK, SHIMMER3_ADXL371_ACCEL_RANGE_OPTIONS, SHIMMER3_ADXL371_ACCEL_RATE_OPTIONS, SHIMMER3_BMP180_PRESSURE_RESOLUTION_OPTIONS, SHIMMER3_BMP280_PRESSURE_RESOLUTION_OPTIONS, SHIMMER3_BMP390_PRESSURE_OVERSAMPLING_OPTIONS, SHIMMER3_BMP390_PRESSURE_RATE_OPTIONS, SHIMMER3_BMP581_PRESSURE_OVERSAMPLING_OPTIONS, SHIMMER3_BMP581_PRESSURE_RATE_OPTIONS, SHIMMER3_BT_BAUD_RATE_OPTIONS, SHIMMER3_DEFAULTS, SHIMMER3_FACTORY_TEST_MIN_FIRMWARE, SHIMMER3_FACTORY_TEST_TYPE, SHIMMER3_FACTORY_TEST_TYPES, SHIMMER3_GSR_RANGE_CONDUCTANCE_OPTIONS, SHIMMER3_GSR_RANGE_RESISTANCE_OPTIONS, SHIMMER3_INFOMEM_FIELD_GROUPS, SHIMMER3_INFOMEM_FIELD_SCHEMA, SHIMMER3_INQ_CHANNELS_OFFSET, SHIMMER3_INQ_CONFIG_LENGTH, SHIMMER3_INQ_CONFIG_OFFSET, SHIMMER3_INQ_NUM_CHANNELS_OFFSET, SHIMMER3_LIS2DW12_ACCEL_RANGE_OPTIONS, SHIMMER3_LIS2DW12_ACCEL_RATE_HPM_OPTIONS, SHIMMER3_LIS2DW12_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LIS2MDL_MAG_RANGE_OPTIONS, SHIMMER3_LIS2MDL_MAG_RATE_OPTIONS, SHIMMER3_LIS3MDL_ALT_MAG_RANGE_OPTIONS, SHIMMER3_LIS3MDL_ALT_MAG_RATE_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RATE_HR_OPTIONS, SHIMMER3_LSM303AH_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LSM303AH_MAG_RANGE_OPTIONS, SHIMMER3_LSM303AH_MAG_RATE_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RATE_HR_OPTIONS, SHIMMER3_LSM303DLHC_ACCEL_RATE_LPM_OPTIONS, SHIMMER3_LSM303DLHC_MAG_RANGE_OPTIONS, SHIMMER3_LSM303DLHC_MAG_RATE_OPTIONS, SHIMMER3_LSM6DSV_ACCEL_GYRO_RATE_OPTIONS, SHIMMER3_LSM6DSV_ACCEL_RANGE_OPTIONS, SHIMMER3_LSM6DSV_GYRO_RANGE_OPTIONS, SHIMMER3_MPU9X50_ACCEL_RANGE_OPTIONS, SHIMMER3_MPU9X50_GYRO_RANGE_OPTIONS, SHIMMER3_MPU9X50_MAG_RATE_OPTIONS, NACK as SHIMMER3_NACK, NEED_MORE$1 as SHIMMER3_NEED_MORE, SHIMMER3_OLD_IMU_MAG_FORMATS, SHIMMER3_RESPONSE_PAYLOAD_LENGTHS, RESYNC$1 as SHIMMER3_RESYNC, SHIMMER3_SAMPLING_CLOCK_FREQ, SHIMMER3_SAMPLING_RATES_HZ, SHIMMER3_SENSOR_LABELS, SHIMMER3_SPP_SERIAL_OPTIONS, SHIMMER3_SPP_UUID, SHIMMER3_SR_BOARD_IDS, SHIMMER3_STATUS_PAYLOAD_BYTES, SHIMMER_FACTORY_TEST_CLASSIFIERS, SHIMMER_PLATFORM_NAMES, SHIMMER_SR_BOARD_NAMES, SHIMMER_SR_ID_PAGE_SIZE, SHIMMER_UART_CRC_INIT, SMARTDOCK_BASE_CMD, SMARTDOCK_CONNECTION_TYPE, SMARTDOCK_DEFAULTS, SMARTDOCK_LINE_TERMINATOR, SOUND_LEVEL_CHANNEL_ID, SOUND_LEVEL_COUNTS_PER_DB, SOUND_LEVEL_NAME, SOUND_LEVEL_NO_LEVEL, SOUND_LEVEL_UNIT, SR_BOARD, STALE_KXTC9_DEFAULT_OFFSET, STALE_KXTC9_DEFAULT_SENSITIVITY, STALE_LN_ACCEL_DEFAULT_WARNING, STREAM_MODE, SdLogFormatError, SdTransferError, SensorADC, SensorBase, SensorBitmapShimmer3, SensorLIS2DW12, SensorLSM6DS3, SensorLSM6DSV, SensorMAX32674, SensorMLX90632, SensorPPG, SensorVD6283, SettlingHold, Shimmer3Client, Shimmer3RClient, SlipDecoder, SmartDockClient, StreamStatsTracker, StreamTimeline, TEMPERATURE_NAME, TEST_MODE_ID, TEST_SIGNAL_FREQUENCY_LABELS, TICKS_PER_MS, TICKS_PER_SECOND, TIMESTAMP_FIELD, UART_COMPONENT, UART_CONFIG_COMMANDS, UART_DOCK_BAUD_RATE, UART_PACKET_CMD, UART_PACKET_HEADER, UART_PROP, UNIX_TIMESTAMP_NAME, UNKNOWN_CHANNEL_ASSUMED_BYTES, UnknownExgKnobError, VERISENSE_BLE_SCHEDULE_DEFAULTS, VERISENSE_BLE_SCHEDULE_RANGES, VERISENSE_BLE_SYNC_SCHEDULES, VERISENSE_BLUETOOTH_OFF_MIN_FW, VERISENSE_CALIBRATION_MIN_FW, VERISENSE_DEFAULT_CALIBRATION_WARNING, VERISENSE_DEFAULT_PASSKEY_BY_ID, VERISENSE_DFU_BOOTLOADER_NAME_PREFIX, VERISENSE_DFU_BOOTLOADER_NAME_PREFIXES, VERISENSE_DFU_CONNECT_ATTEMPTS, VERISENSE_DFU_FAST_PACKET_DELAY_MS, VERISENSE_DFU_REBOOT_DELAY_MS, VERISENSE_DFU_RELIABLE_PACKET_DELAY_MS, VERISENSE_DFU_RETRY_DELAY_MS, VERISENSE_DFU_ROUTINE_LOG_REGEX, VERISENSE_DFU_SET_MODE_TIMEOUT_MS, VERISENSE_DFU_TRANSIENT_ERROR_REGEX, VERISENSE_HUB_PPG_CHANNELS, VERISENSE_HUB_PPG_CHANNELS_MIN_FW, VERISENSE_HUB_PPG_CHANNEL_BITS, VERISENSE_HUB_PPG_FAST_MIN_PPG_SR, VERISENSE_HUB_PPG_FAST_RATE_HZ, VERISENSE_HUB_PPG_FULL_SCALE, VERISENSE_HUB_PPG_LEGACY_COLUMNS_WARNING, VERISENSE_HUB_PPG_PHOTODIODES, VERISENSE_HUB_PPG_RATE_HZ, VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW, VERISENSE_HW_MAJOR_FRIENDLY_NAMES, VERISENSE_LSM6DSV_OP_MODES_MIN_FW, VERISENSE_LSM6DSV_OP_MODE_G, VERISENSE_LSM6DSV_OP_MODE_XL, VERISENSE_MAX_PLAUSIBLE_UNIX_SECONDS, VERISENSE_OPERATIONAL_FIELD_FALLBACK_GROUP_ID, VERISENSE_OPERATIONAL_FIELD_GROUPS, VERISENSE_OPERATIONAL_FIELD_GROUP_SENSOR, VERISENSE_OPERATIONAL_FIELD_SCHEMA, VERISENSE_OP_CONFIG_BYTE_SIZE, VERISENSE_PPG_BOTH_PDS_BIT, VERISENSE_PPG_BOTH_PDS_MIN_FW, VERISENSE_PPG_CHANNELS, VERISENSE_PPG_CHANNEL_BITS, VERISENSE_PPG_ENABLE_KEYS, VERISENSE_PPG_FW_CONTROL_BIT, VERISENSE_PPG_FW_CONTROL_FRAME_CLK_HZ, VERISENSE_PPG_FW_CONTROL_FRAME_CLOCKS, VERISENSE_PPG_FW_CONTROL_MIN_FW, VERISENSE_PPG_SMP_AVE, VERISENSE_PPG_SR_HZ, VERISENSE_PPG_STREAM_LED_CURRENT_BYTES, VERISENSE_SENSOR_ENABLE_FIELDS, VERISENSE_SENSOR_RATE_DEFAULT_GROUPS, VERISENSE_SERIAL_DFU_OBJECT_ATTEMPTS, VERISENSE_SERIAL_DFU_REQUEST_TIMEOUT_MS, VERISENSE_STREAM_CSV_TIME_COLUMNS, VERISENSE_STREAM_SENSOR_LABELS, VERISENSE_USB_DFU_PID, VERISENSE_USB_DFU_PORT_FILTERS, VERISENSE_USB_DFU_REENUMERATION_DELAY_MS, VERISENSE_USB_DFU_VID, VOLTAGE_REFERENCE_LABELS, VerisenseBleDevice, VerisensePpgLedTestError, VerisenseSerialDfu, WIRED_DEFAULTS, NEED_MORE$2 as WIRED_NEED_MORE, RESYNC$2 as WIRED_RESYNC, WebBluetoothTransport, WebSerialTransport, WiredShimmerClient, allowsSingleTouch, appendCrc, applyAudioModeRules, applyButtonLogModeRules, applyDuplicateSuffix, applyExgKnobEdits, applyExgMustBeBits, applyExgPreset, applyImuCalibration, applySensorToggle, applyTcxoRule, asmRtcBytesToUnixSeconds, asmRtcMinutesBytesToUnixSeconds, assertShimmerSrBoardWritable, audioFingerprintRecordTicks, audioGainPresetOf, audioModeOf, audioModeRecordsSpeech, audioSampleTicks, badResponseReason, baseHardwareType, battAdcToVoltage, battVoltageToPercentage, brandNameProblem, buildAbortCmd, buildBaseCommand, buildBlankBrandRecord, buildBrandRecord, buildDefaultVerisenseCalibrationSet, buildDeleteCmd, buildFreeSpaceCmd, buildGetExgRegsCommand, buildHeader, buildListDirCmd, buildMemReadPayload, buildMemWritePayload, buildMessage, buildParsedCsvFileName, buildProductionConfigPayload, buildReadCmd, buildReadPacket, buildSelectSlotCommand, buildSetExgRegsCommand, buildSetFactoryTestCommand, buildShimmer3Schema, buildShimmerSrIdPage, buildStatCmd, buildStreamSchema, buildUartPacket, buildUploadBinaryFileName, buildVerisenseAdvertisedName, buildVerisenseDfuRequestDeviceOptions, buildWritePacket, buttonModeOf, calibSensorIdForGroup, calibTsBytesToUnixSeconds, calibrateExgSample, calibrateGsrChannel, calibrateGsrDataToResistanceFromAmplifierEq, calibrateGsrSample, calibrateShimmer3RAdcChannel, calibrateStreamFrame, calibrateU12AdcValue, calibrateVector3, calibrationBlobCrc, canRecordPressesWith, channelFormatsFor, channelIdToSensorBit, channelLayoutDiffersByGeneration, checkConfigBytesValid, checkImuRateCoversPacketRate, checkSensorRules, checkVerisenseAlgorithmHubConfig, checkVerisenseLsm6dsvConfig, checkWrAccelRateCoversPacketRate, clampSourceVoltageMv, classifyBaseResponse, classifyFactoryTestAckPacket, classifyLiteProtocolAck, classifyPpgLedTestFailure, classifyVerisenseDfuError, clearExgResolutionFlags, clonePpk2Modifiers, compareIf820Versions, compareInfoMemExcluding, compareVerisenseFirmwareVersion, compensateBmp180, compensateBmp280, compensateBmp390, compensateBmp581, compensatePressure, computeVerisensePairingPin, consensysBackupSegments, consensysMacFolderName, consensysSerialControlLines, convertSourceVoltage, correctAudioMode, correctButtonLogMode, correctShimmerSamplingRate, crc16_ccitt_false, crc32, crcTrailerBytes, createBlankVerisenseOperationalConfig, createCsvRecorder, createCsvTableWriter, createVerisenseStreamRecorder, csvCell, csvRow, decodeButtonLogMode, decodeExgRegisters, decodeExgRegsResponse, decodeSdLogFile, decodeSdLogValue, decodeSdSession, decodeVerisenseBleOptimizationResult, decodeVerisensePpgBothPdsHeader, decodeVerisensePpgFwControlHeader, defaultDeviceName, defaultTrialIdentity, defaultVerisenseImuCalibration, defaultVerisensePasskeyForId, deleteDownloadedFromCard, deriveExpPower, deriveLis2dw12AccelRate, deriveLis2dw12ConfigOnEnableChange, deriveLsm6dsvAccelGyroRate, deriveLsm6dsvRateOnEnableChange, deriveMpu9x50GyroAccelRate, deriveMpu9x50RateOnEnableChange, deriveShimmer3FirmwareVersionCode, deriveVerisenseMacIdFromName, describeAudioFault, describeAudioMode, describeAudioState, describeButtonLogMode, describeEventRecord, describePlatformSupport, describeSensorRules, describeShimmerHardware, describeVerisenseChargerStatus, detectExgPreset, detectExgReferenceMode, detectFactoryTestReportFamily, deviceWriteDivergentRanges, divisorToSamplingRate, doesPressToggleLogging, doesUndockStartLogging, downloadCsvBlob, downloadSdTree, drainByteStream, encodeAudioMode, encodeButtonLogMode, encodeExgRegisters, encodeSdPath, enforceVerisenseBluetoothOffFirmwareGuard, enforceVerisenseCommsChannelInterlock, ensureDirectoryPath, enumerateSdTree, evaluateParsedFileSplit, eventChannelBoardSupport, eventFrameLength, eventTicksToUnixMs, exgBanksEqualIgnoringStatus, exgChannelMillivoltFactor, exgConflictingSensors, exgKnobOptions, exgPresetLabel, exgRateSettingFromFreq, exgReferenceElectrodeOptions, exgResolutionFromSensors, expectedVerisenseStreamSensorIds, expectedVerisenseStreamSensorIdsFromConfig, extractBaseLine, factoryTestReportToCsvRows, fatDateTimeToDate, formatByteArrayAsHex, formatByteAsHex, formatPendingEventProperties, formatSchedulerPayloadForLog, formatSdImportStamp, formatShimmerSrBoardName, formatShimmerSrCode, formatStatusPayloadForLog, formatVerisenseChargerStatus, formatVerisenseFirmwareVersion, formatVerisenseHardwareRevision, formatVerisenseUnixAndHuman, fwCompare, generateCalibDump, generateInfoMem, generateKinematicCalibBlock, generationFromHardwareVersion, getDefaultCalibration, getFirstPayloadIndex, getGroupDefaults, getOversamplingRatioADS1292R, getVerisenseCalibrationSensorAvailability, getVerisenseCalibrationSensors, getVerisenseHardwareCapabilities, getVerisenseHardwareFriendlyName, getVerisenseHardwareRevision, getVerisenseHardwareSensorSupport, getVerisenseStreamSensorLabel, getVerisenseStreamingBatteryVoltageMultiplier, getVerisenseSupportedOperationalFieldGroupIds, groupForCalibSensorId, gsrRangeForSample, gyroOnTheFlyWindow, hasSensorBit, hhmmToMinutesSinceMidnight, if820OtaSensorSupport, if820OtaStatusText, inferShimmer3Generation, inferVerisenseChargerChipFamily, inferVerisenseLookupBankCount, infoMemFieldsFor, inquiryNumChannelsOffset, interpretShimmer3InquiryResponse, isAckCommand, isAudioFaultFatal, isBadResponse, isBmp581PresentPerSrNumber, isButtonDisabled, isCrcMode, isDoublePress, isExgRespirationEnabled, isGenerationSensitiveChannel, isGyroOnTheFlyEnabled, isIf820OtaTransientError, isIf820UpdateAvailable, isLoggingDisabled, isNackCommand, isNewImuSensors, isRoutineVerisenseDfuLogMessage, isSafeFirmwareArchiveName, isSameShimmerSrBoard, isSdLoggingFirmware, isShimmerSrBoardAtLeast, isShimmerSrBoardValid, isStaleKxtc9DefaultCalibration, isSupportedEightByteDerivedSensors, isSupportedMpl, isSupportedRtcConfigViaUart, isSupportedSdLogSync, isTtlInputEnabled, isUniformByteArray, isUsbDfuUnsupportedError, isVerisenseBluetoothEnabled, isVerisenseGsrSupportedHardware, isVerisenseLightDarkChannelEnabled, isVerisenseLipoBatteryHardware, isVerisensePpgLedTestError, isVerisenseSecondGenerationHardware, joinAudioMode, joinButtonMode, keepsLinkCrcWhenSensingStops, lis2dw12AccelRateHz, listShimmerSrBoards, localCivilUnixSecondsNow, logTriggersOf, lsm6dsvAccelGyroRateHz, macShortId, makeKinematicCalibration, matrixInverse3x3, matrixMultiply3x3, minutesSinceMidnightToHHMM, msToRtcBytesLE, nearestUserButtonEnable, nextAvailableDuplicateFileName, nextReconnectDelayMs, normalizeBytePayload, normalizeOperationalConfig, nudgeGsrResistance, objectClusterColumns, objectClusterRow, padVerisenseOperationalConfig, parseActiveSlot, parseAudioFingerprintFile, parseAudioFingerprintHeader, parseAudioFingerprintRecord, parseAudioStatus, parseAudioWavHeader, parseBatteryStatus, parseBleLinkDebugPayload, parseBluetoothModuleVersion, parseBmp180Coefficients, parseBmp280Coefficients, parseBmp390Coefficients, parseBrandRecord, parseCalibDump, parseCalibrationBlob, parseDeleteRsp, parseEventChannelStatus, parseEventFile, parseEventFrame, parseEventLogPayload, parseEventRecord, parseExpansionBoard, parseFreeSpaceRsp, parseHeader, parseHexByteString, parseInfoMem, parseKinematicCalibBlock, parseListDirRsp, parseLookupTablePayload, parseMacId, parseMessage, parsePayloadCrcErrorBankIndexes, parsePendingEvents, parsePpk2Metadata, parsePressureCalibrationResponse, parseProductionConfigPayload, parseProductionConfigPayloadFull, parseRecordBufferDetailsPayload, parseSchedulerDebugPayload, parseSdLogHeader, parseSdSessionName, parseSdTrialFolderName, parseShimmer3DeviceVersionResponse, parseShimmer3FwVersionResponse, parseShimmer3StatusBytes, parseShimmerFactoryTestReport, parseSlotOccupancy, parseSmartDockVersion, parseStatRsp, parseStatusPayload, parseUartPacket, parseVerisenseAdvertisedName, parseVerisenseFactoryTestReport, parseVersionInfo, patchSecureDfuSendOperation, planStreamResume, promiseWithTimeout, readExgField, readExgKnobs, readInfoMemFieldValue, readVerisenseOperationalFieldValue, reconnectDelayMs, recordsAudioFingerprint, recordsButtonPresses, recordsRawAudio, reorderWindowTicks, requireShimmer3FactoryTestType, requiresExpansionPower, resolveChannelFormat, resolveFieldIndex, resolveHardwarePpgSupport, resolveInfoMemLayout, resolveReconnectPolicy, resolveVerisenseSensorRateFieldKey, respirationPhaseOptions, runIf820OtaUpdate, runVerisenseDfuUpdate, samplingRateHzFromDivider, samplingRateToDivisor, sdCompanionKindOf, sdCompanionPathFor, sdCrc16, sdDataPathForCompanion, sdMessageSpan, sdStatusToString, sdXferStatusToString, selectDumpCalibrations, sensorAvailability, sensorConflicts, sensorRuleLabel, sensorRuleMask, serializeCalibrationBlob, setExgFieldPreserving, setVerisenseDfuModeWithRetry, setVerisenseOperationalBitRange, shimmer3ControlMessageLength, shimmer3FactoryTestRefusal, shimmer3FactoryTestTypeInfo, shimmer3RMayRecordAudio, shimmer3RRecordsAudio, shimmer3SensorLabel, shimmer3SupportsBatteryRequest, shimmer3SupportsExg, shimmer3SupportsRebootOnDisconnect, shimmer3SupportsSetFeature, shimmer3SupportsStatusRequest, shimmer3UsesThreeByteTimestamp, shimmer3rControlMessageLength, shimmerFactoryTestReportToCsvRows, shimmerUartCrcByte, shimmerUartCrcCalc, shimmerUartCrcCheck, shouldOverrideCalibration, slipEncode, soundLevelDbA, soundLevelEnabled, soundLevelSupportedByReadback, splitAudioMode, splitButtonMode, startAutoReconnect, statusPayloadBytesFor, summariseExgBanks, summariseExgCalibration, supportsVerisenseBluetoothOff, supportsVerisenseCalibration, supportsVerisenseHubPpgChannels, supportsVerisenseMagnetometer, supportsVerisensePpgBothPds, supportsVerisensePpgFwControl, transportAdvice, transportAvailability, tryExtractSdMessage, twoByteCrcOverrunsStatusPush, unixSecondsToAsmRtcBytes, unixSecondsToCalibTsBytes, updateExgSetting, updateVerisenseDfuImageWithRetry, utcToLocalCivilMillis, verifyCrc, verisenseDeviceFileTag, verisenseDfuAttemptLabel, verisenseFactoryTestReportToCsvRows, verisenseHubPpgBlockChannels, verisenseHubPpgBothPds, verisenseHubPpgChannels, verisenseHubPpgFwControl, verisenseHubPpgLegacyColumns, verisenseHubPpgRateHz, verisenseLsm6dsvAccelOdrForOpMode, verisenseLsm6dsvGyroOdrForOpMode, verisensePpgBothPdsActive, verisensePpgFwControlActive, verisensePpgFwControlRate, verisensePpgNeedsAlgorithmHub, verisenseStreamCsvKey, verisenseStreamCsvLayout, whenIf820OtaDeviceIdle, wiredPacketLength, withPressRecording, withSoundLevel, withoutPressRecording, writeInfoMemFieldValue, writeVerisenseOperationalFieldValue };
+export type { ADCBatterySample, ADCGSRSample, ADCPayloadSample, AckVerdict, ActivityAtDrop, ApplicableExgPreset, AsmCommand, AsmProperty, AudioFileIdentity, AudioFingerprintChunk, AudioFingerprintFile, AudioFingerprintHeader, AudioFingerprintRecord, AudioModeParts, AudioStatus, AudioWavHeader, AutoReconnectAbandonReason, AutoReconnectAbandoned, AutoReconnectAttempt, AutoReconnectFailure, AutoReconnectHandle, AutoReconnectOptions, AutoReconnectOutcome, AutoReconnectResult, AutoReconnectTimers, Availability, BleLinkAutoOptimizeOptions, BleLinkAutoOptimizeResult, BleLinkAutoOptimizeSample, BleLinkAutoOptimizeStopReason, BleThroughputTestOptions, BleThroughputTestResult, BluetoothModuleFamily, BluetoothModuleVersion, BluetoothModuleVersionEntry, Bmp180Coefficients, Bmp280Coefficients, Bmp390Coefficients, Bmp581DetectionContext, BrandRecord, BrandRecordFields, BuildStreamSchemaOptions, ButtonLogModeBehaviour, ButtonLogModeSettings, ButtonLogging, ButtonMode, ButtonModeParts, CalibDump, CalibDumpRecord, CalibDumpVersion, CalibReadSource, CalibratedGsr, CalibrationBlock, CalibrationBlockInput, CalibrationSet, CalibrationSetInput, ChannelFormat, ChannelUnit, ChargingStatus, CompensatedPressure, CrcMode, CsvByteSink, CsvDownload, CsvFileResult, CsvRecorder, CsvRecorderColumn, CsvRecorderFrame, CsvRecorderLog, CsvRecorderOptions, CsvTableWriter, CsvTableWriterOptions, Cyw20820VersionDetails, DebugCommandId, DecodedExgRegisters, DeviceKind, DeviceMode, DeviceWriteDivergentRanges, DiscoveredDevice, DownloadSdTreeOptions, DrainOptions, DrainResult, DrainVerdict, DropReason, DumpCalibrationsByGroup, EvaluateParsedSplitInput, EventChannelBoardSupport, EventChannelStatus, EventFile, EventFileHeader, EventRecord, ExgApplyBoard, ExgApplyInput, ExgApplyResult, ExgBanks, ExgCalibrationSource, ExgCalibrationSummary, ExgChannelSettings, ExgChipIndex, ExgFieldName, ExgFieldValue, ExgGainValue, ExgKnobEdit, ExgKnobField, ExgKnobOption, ExgLeadOffSettings, ExgPreset, ExgReferenceMode, ExgResolution, ExgRespirationSettings, ExgRldSettings, ExgSampleResolution, ExgStatusBits, ExgTestSignalSettings, ExpansionBoardInfo, FactoryTestClassifier, FactoryTestFailureReason, FactoryTestGrammar, FactoryTestLineContext, FactoryTestLineRule, FactoryTestMetricValue, FactoryTestOverall, FactoryTestReportFamily, FactoryTestReportParsedBase, FactoryTestResult, FactoryTestRunOptions, FactoryTestState, FactoryTestVerdict, FieldKind, GenerateInfoMemOptions, GroupDefaults, GyroOnTheFlyInfo, IShimmerClient, If820OtaCharacteristicLike, If820OtaDeviceLike, If820OtaGattServerLike, If820OtaOptions, If820OtaProgress, If820OtaResult, If820OtaSensorIdentity, If820OtaSensorSupport, If820OtaServiceLike, ImuCalibration, ImuFamily, ImuRateCoverage, InertialCalibration, InertialGroup, InfoMemCalibrationBlocks, InfoMemContext, InfoMemDeviceConfig, InfoMemFieldDefinition, InfoMemFieldGroup, InfoMemFieldKind, InfoMemFieldOption, InfoMemFieldSubgroup, InfoMemFieldsForOptions, InfoMemImuConfig, InfoMemLayout, InfoMemSdConfig, KinematicCalibration, LIS2DW12Sample, LSM6DS3Sample, LSM6DSVSample, Lis2dw12AccelDefaults, LogTriggers, LoopbackTransportOptions, LoopbackWrite, MAX32674Sample, MLX90632Sample, MessageLengthFn, MinMaxBin, NavigatorLike, ObjectClusterColumn, ObjectClusterColumnOptions, OpIdx, Opcode, PPGChannel, PPGChannelSample, PPGSample, ParseKinematicOptions, ParsedSplitReason, PendingEventPropertyLabel, PlatformSupport, Ppk2Command, Ppk2Modifiers, Ppk2Options, Ppk2RangeTable, Ppk2SampleBatch, PressureCalibration, PressureCoefficients, PressureSensorKind, ProductionConfig, ProductionConfigBuildOptions, ProductionConfigFull, ReconnectPolicy, RtcDriftMonitorOptions, RtcDriftSample, RtcDriftSampleEvent, RtcDriftSampleInput, RunHardwareTestReportOptions, SdCardSpace, SdCompanionKind, SdDataFrame, SdDestinationLayout, SdDirEntry, SdExtractResult, SdFileStat, SdListDirPage, SdLogCalibrationBytes, SdLogChannel, SdLogChannelCalibrationInfo, SdLogChannelSpec, SdLogDataType, SdLogDecodeOptions, SdLogDecodeResult, SdLogExpansionBoard, SdLogFormatErrorCode, SdLogHeader, SdLogImuRanges, SdLogPressureSensor, SdLogRecord, SdMessage, SdOneShotResponse, SdRemoteFile, SdRemoteTree, SdStatusFrame, SdTransferProgress, SdTransferSummary, SecureDfuLike, SensorAvailability, SensorBitmapShimmer3Key, SensorField, SensorGate, SensorMap, SensorRuleChange, SensorRuleCheck, SensorRuleDescription, SensorRuleKey, SensorRuleState, SensorRuleViolation, SensorStreamStats, SensorToggleResult, SerialControlLines, SerialDfuTransportLike, SettlingHoldOptions, Shimmer3ChannelField, Shimmer3ClientOptions, Shimmer3DeviceStatus, Shimmer3DeviceVersion, Shimmer3FactoryTestType, Shimmer3FactoryTestTypeInfo, Shimmer3FwVersion, Shimmer3Generation, Shimmer3InquiryResult, Shimmer3RClientOptions, Shimmer3RFramingOptions, Shimmer3SensorLabel, Shimmer3SensorOption, Shimmer3StreamSchema, ShimmerClientOptions, ShimmerFactoryTestIoStatus, ShimmerFactoryTestMcuInfo, ShimmerFactoryTestModelInfo, ShimmerFactoryTestReportFamily, ShimmerFactoryTestReportParsed, ShimmerGeneration, ShimmerHardwareDescription, ShimmerSrBoard, ShimmerSrBoardChoice, ShimmerTransport, ShimmerTransportKind, SlotOccupancy, SmartDockActiveSlot, SmartDockClientOptions, SmartDockConnectionType, SmartDockHardwareType, SmartDockInfo, SmartDockResponseKind, SmartDockVersionInfo, StreamCalibrationInfo, StreamCalibrationSource, StreamCalibrationState, StreamContribution, StreamLossStats, StreamPacket, StreamResumeAction, StreamSchemaBase, StreamSchemaField, StreamStamp, StreamStatsSnapshot, StreamTimelineOptions, TestModeId, ThroughputTestOptions, ThroughputTestResult, TimelineSource, TimelineState, TimestampBits, TimestampFmt, TransferLoggedDataOptions, TransferLoggedDataResult, TransportCapabilities, TransportKind, TransportNeed, TransportScanner, TransportWriteOptions, UartComponent, UartComponentProperty, UartPacketCmd, UartPermission, UartRxPacket, Unsubscribe, VD6283Sample, VerisenseAdvertisedNameParts, VerisenseAlgorithmHubConfigIssue, VerisenseAlgorithmHubConfigIssueCode, VerisenseBleLinkDebugPayload, VerisenseBleOptimizationResult, VerisenseBleSyncSchedule, VerisenseCalibrationAvailability, VerisenseCalibrationRange, VerisenseCalibrationSensor, VerisenseChargerChipFamily, VerisenseClientOptions, VerisenseCommandResponse, VerisenseConnectRetryInfo, VerisenseConnectWithRetryOptions, VerisenseDfuErrorCategory, VerisenseDfuErrorInfo, VerisenseDfuFlowOptions, VerisenseDfuImage, VerisenseDfuPackage, VerisenseDfuRetryInfo, VerisenseEventLogEntry, VerisenseFactoryTestMcuInfo, VerisenseFactoryTestMetricValue, VerisenseFactoryTestModelInfo, VerisenseFactoryTestOverall, VerisenseFactoryTestReportParsed, VerisenseFactoryTestResult, VerisenseFactoryTestVerdict, VerisenseFirmwareVersion, VerisenseHardwareCapabilities, VerisenseHardwareRevision, VerisenseHardwareRevisionSource, VerisenseHardwareSensorSupport, VerisenseHubPpgChannel, VerisenseHubPpgLedCounts, VerisenseHubPpgLedMa, VerisenseImuGeneration, VerisenseLookupTableEntry, VerisenseLookupTablePayload, VerisenseLsm6dsvConfigIssue, VerisenseLsm6dsvConfigIssueCode, VerisenseMessage, VerisenseOperationalField, VerisenseOperationalFieldDefinition, VerisenseOperationalFieldGroupDefinition, VerisenseOperationalFieldKind, VerisenseOperationalFieldOption, VerisenseOperationalSensorEnableField, VerisensePpgFwControlHeader, VerisensePpgFwControlRate, VerisensePpgLedTestFailureReason, VerisenseRecordBufferDetails, VerisenseSchedulerDebugPayload, VerisenseSchedulerDebugPayloadForLog, VerisenseSensorRateDefaultField, VerisenseSensorRateDefaultGroup, VerisenseSerialDfuOptions, VerisenseSerialDfuProgress, VerisenseStatusPayload, VerisenseStatusPayloadForLog, VerisenseStreamCsvColumn, VerisenseStreamCsvFile, VerisenseStreamCsvLayout, VerisenseStreamFileProgress, VerisenseStreamFileResult, VerisenseStreamRecorder, VerisenseStreamRecorderOptions, VerisenseStreamRecordingResult, VerisenseStreamSensorEnables, VerisenseUnixAndHumanTimestamp, WebBluetoothTransportOptions, WebSerialTransportOptions, WiredBatteryStatus, WiredIdentity, WiredShimmerClientOptions, WiredVersionInfo, WrAccelRateCoverage };
