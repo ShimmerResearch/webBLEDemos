@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-const SDK_VERSION = '0.5.42';
+const SDK_VERSION = '0.5.43';
 
 /**
  * Container for a single decoded sensor frame.
@@ -7214,8 +7214,8 @@ function encodeExgRegisters(settings) {
  *     arrays above SensorEXG's setters. See {@link EXG_PRESET_ARRAYS}.
  *   - preset detection       : SensorEXG.isEXGUsingDefault*
  *     (SensorEXG.java:2680-2763), invoked in the order
- *     Respiration → ECG → EMG → TestSignal → Custom
- *     (ShimmerObject.java:1791-1820)
+ *     Respiration → ECG → EMG → TestSignal → ThreeUnipolar → Custom
+ *     (ShimmerObject.internalCheckExgModeAndUpdateSensorMap, :8398-8460)
  *   - resolution ↔ bitmap    : ShimmerObject.checkExgResolutionFromEnabledSensorsVar
  *     (ShimmerObject.java:7255-7279), using the ConfigByteLayoutShimmer3
  *     sensor-bitmap masks (ConfigByteLayoutShimmer3.java:300-303).
@@ -7232,7 +7232,7 @@ function encodeExgRegisters(settings) {
  * master a29481fe) and never hands an ExG sensor on to `SensorEXG`. ShimmerObject
  * has its own copy of each preset setter, and each one sets all four channel gains
  * at once with `setExGGainSetting(int)` (:7946):
- *   - ECG, respiration, custom: GAIN_4 (:7415, :7516, :7570)
+ *   - ECG, respiration, custom, three unipolar inputs: GAIN_4 (:7415, :7516, :7570, :7589)
  *   - EMG: GAIN_12 (:7449) — chip 2's powered-down channels included
  *   - test signal: GAIN_1 (:7483)
  * ShimmerObject's custom setter also leaves the CH1 input selection commented out
@@ -7277,6 +7277,15 @@ const EXG_PRESET_ARRAYS = Object.freeze({
     custom: {
         exg1: Object.freeze([2, 163, 16, 64, 71, 0, 0, 0, 2, 1]),
         exg2: Object.freeze([2, 163, 16, 64, 71, 0, 0, 0, 2, 1]),
+    },
+    /**
+     * ShimmerObject.setExgThreeUnipolarInput (:7579), Consensys's "Three Unipolar Inputs": gain 4;
+     * chip 1's two channels and chip 2's channel 2 RLDIN-to-negative, chip 2's channel 1 shorted;
+     * chip 1's RLD buffer on, its reference at half the supply. Three channels, both chips enabled.
+     */
+    'three-unipolar': {
+        exg1: Object.freeze([2, 160, 16, 71, 71, 32, 0, 0, 2, 3]),
+        exg2: Object.freeze([2, 160, 16, 65, 71, 0, 0, 0, 2, 1]),
     },
 });
 // Sensor-bitmap masks (ConfigByteLayoutShimmer3.java:300-303 == SensorBitmapShimmer3).
@@ -7337,10 +7346,12 @@ function allZero(bank) {
  * proceeds purely on the input-selection/respiration fields), and empty banks
  * report 'off'.
  *
- * Evaluation order is Respiration → ECG → EMG → TestSignal → Custom
- * (ShimmerObject.java:1791-1820): respiration shares the ECG input selections
- * and is distinguished only by its modulation/demodulation bits, so it must be
- * tested first.
+ * Evaluation order is Respiration → ECG → EMG → TestSignal → ThreeUnipolar →
+ * Custom (ShimmerObject.internalCheckExgModeAndUpdateSensorMap, :8398-8460):
+ * respiration shares the ECG input selections and is distinguished only by its
+ * modulation/demodulation bits, so it must be tested first. Three unipolar
+ * inputs ({@link isExgThreeUnipolar}) come after the test signal, as in the
+ * driver; before 0.5.43 this function called them 'custom'.
  *
  * **Respiration is detected on those two bits alone**, without looking at the
  * input-selection nibbles — so a bank that enables the respiration circuitry
@@ -7388,17 +7399,17 @@ function detectExgPreset(exg1, exg2, enabledSensors) {
         return 'emg';
     if (bothChips && c1ch1 === 5 && c1ch2 === 5 && c2ch1 === 5 && c2ch2 === 5)
         return 'test-signal';
+    if (isExgThreeUnipolar(exg1, exg2, enabledSensors))
+        return 'three-unipolar';
     return 'custom';
 }
 /**
  * The mode that decides which reference electrodes the Java driver offers
  * (`ShimmerObject.checkWhichExgRefElectrodeValuesToUse`, `ShimmerObject.java:8502-8542`,
  * DEV-1635): respiration, ECG, EMG, test signal, three unipolar inputs, else
- * custom, in that order. It is {@link detectExgPreset} with the driver's
- * three-unipolar check added (`isEXGUsingDefaultThreeUnipolarConfiguration`,
- * `ShimmerObject.java:8329-8339`: both chips at one resolution, inputs RLDIN to
- * the negative input on chip 1's channels and chip 2's channel 2, chip 2's
- * channel 1 shorted). Banks with nothing enabled are custom, as in
+ * custom, in that order. It is {@link detectExgPreset}, which has made the
+ * driver's three-unipolar check ({@link isExgThreeUnipolar}) itself since
+ * 0.5.43, except that banks with nothing enabled are custom, as in
  * shimmer-host-core (`exg_mode`).
  *
  * @param enabledSensors as for {@link detectExgPreset}: without it the
@@ -7406,11 +7417,7 @@ function detectExgPreset(exg1, exg2, enabledSensors) {
  */
 function detectExgReferenceMode(exg1, exg2, enabledSensors) {
     const preset = detectExgPreset(exg1, exg2, enabledSensors);
-    if (preset !== 'custom' && preset !== 'off')
-        return preset;
-    return preset === 'custom' && isExgThreeUnipolar(exg1, exg2, enabledSensors)
-        ? 'three-unipolar'
-        : 'custom';
+    return preset === 'off' ? 'custom' : preset;
 }
 /**
  * Whether the chips hold three unipolar inputs: the Java driver's
@@ -7447,6 +7454,8 @@ function exgPresetLabel(preset) {
             return 'ExG Test Signal';
         case 'respiration':
             return 'Respiration';
+        case 'three-unipolar':
+            return 'Three Unipolar Inputs';
         case 'custom':
             return 'Custom';
         case 'off':
@@ -7890,7 +7899,8 @@ function readExgKnobs(banks) {
  *     when a Shimmer3 or Shimmer3R sensor is enabled (ShimmerObject overrides
  *     setDefaultConfigForSensor, ShimmerObject.java:6250 at master a29481fe):
  *     setDefaultECGConfiguration (:7401), setDefaultEMGConfiguration (:7435),
- *     setEXGTestSignal (:7471), setDefaultRespirationConfiguration (:7502).
+ *     setEXGTestSignal (:7471), setDefaultRespirationConfiguration (:7502),
+ *     setExgThreeUnipolarInput (:7579).
  *     Each calls clearExgConfig(), then setExgChannelBitsPerMode(sensorId), then
  *     setExGGainSetting(gain) for all four channels (:7946), then a series of
  *     named field writes, then setDefaultExgCommon(samplingRate) (:7602).
