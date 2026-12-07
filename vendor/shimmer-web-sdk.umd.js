@@ -13,7 +13,7 @@
      * from it by the Bump step in cut-release.yml — the release bumps this file
      * as well as package.json, so a published bundle reports its own version.
      */
-    const SDK_VERSION = '0.5.43';
+    const SDK_VERSION = '0.5.46';
 
     /**
      * Container for a single decoded sensor frame.
@@ -6519,6 +6519,13 @@
         0x26: { name: 'Exg2_CH2_16Bit', fmt: 'i16', endian: 'be', sizeBytes: 2 },
         0x12: { name: 'PPG', fmt: 'i16', endian: 'le', sizeBytes: 2 },
         0x1c: { name: 'GSR', fmt: 'u16', endian: 'le', sizeBytes: 2 },
+        // The bridge amplifier (STRAIN_HIGH/STRAIN_LOW): a 12-bit ADC value,
+        // right-aligned and little-endian, on both. The Shimmer3R firmware reads the
+        // SR49's two lines from the ADS7028 and packs them the same way
+        // (`Core/Src/spi.c`, the ADS7028 handler); the Java driver types both `u12`
+        // on either platform. Shimmer3 only until 0.5.44 (DEV-1690).
+        0x27: { name: 'BRIDGE_AMP_HIGH', fmt: 'u16', endian: 'le', sizeBytes: 2 },
+        0x28: { name: 'BRIDGE_AMP_LOW', fmt: 'u16', endian: 'le', sizeBytes: 2 },
     });
     /** Shimmer3-only layer of {@link CHANNEL_FORMAT_OVERRIDES}. */
     const SHIMMER3_CHANNEL_FORMATS = Object.freeze({
@@ -6536,8 +6543,6 @@
         0x14: { name: 'HG_ACCEL_X', fmt: 'i16', endian: 'be', sizeBytes: 2 },
         0x15: { name: 'HG_ACCEL_Y', fmt: 'i16', endian: 'be', sizeBytes: 2 },
         0x16: { name: 'HG_ACCEL_Z', fmt: 'i16', endian: 'be', sizeBytes: 2 },
-        0x27: { name: 'BRIDGE_AMP_HIGH', fmt: 'u16', endian: 'le', sizeBytes: 2 },
-        0x28: { name: 'BRIDGE_AMP_LOW', fmt: 'u16', endian: 'le', sizeBytes: 2 },
     });
     /** Shimmer3R-only layer of {@link CHANNEL_FORMAT_OVERRIDES}. */
     const SHIMMER3R_CHANNEL_FORMATS = Object.freeze({
@@ -6558,7 +6563,7 @@
     /**
      * Per-generation channel table, layered over {@link CHANNEL_FORMATS}.
      *
-     * Six kinds of entry live here, and only the first is cosmetic:
+     * Five kinds of entry live here, and only the first is cosmetic:
      *
      * 1. **The ADC block, `0x0D`-`0x13`.** The IDs are reused with different
      *    meanings on the two platforms — `shimmer_sensing.h:107-122` defines
@@ -6596,19 +6601,18 @@
      *    decoder has always used `i16r` for the Shimmer3 (`sdlog/channels.ts`).
      *    Until DEV-1288 these were shared little-endian, which decoded every
      *    streamed Shimmer3 gyro sample byte-swapped: -591 read as -19971.
-     * 4. **`0x27`/`0x28` STRAIN_HIGH/STRAIN_LOW.** Shimmer3-only: the bridge
-     *    amplifier is an expansion board with no Shimmer3R equivalent, so these
-     *    are deliberately absent from the `shimmer3r` table and a Shimmer3R
-     *    reporting them is reported as an unknown channel rather than guessed at.
-     * 5. **`0x14`-`0x16` HG_ACCEL_X/Y/Z, Shimmer3 only.** The shared entry is the
+     * 4. **`0x14`-`0x16` HG_ACCEL_X/Y/Z, Shimmer3 only.** The shared entry is the
      *    Shimmer3R's 12-bit ADXL371 value. A Shimmer3 sends its 9-axis chip's own
      *    accelerometer there as a plain big-endian `i16`, so this layer overrides
      *    the shared entry (DEV-1338).
-     * 6. **`0x38` SOUND_LEVEL, Shimmer3R only** (DEV-1413): the microphone's
+     * 5. **`0x38` SOUND_LEVEL, Shimmer3R only** (DEV-1413): the microphone's
      *    A-weighted level over its last 128 ms block, a signed 16-bit
      *    little-endian count of 0.01 dB(A), 0x8000 for no level
-     *    (`devices/audio/soundLevel.ts`). A Shimmer3 has no microphone, so, like
-     *    the bridge amplifier the other way round, it resolves to nothing there.
+     *    (`devices/audio/soundLevel.ts`). A Shimmer3 has no microphone, so it
+     *    resolves to nothing there.
+     *
+     * The bridge amplifier's `0x27`/`0x28` are not here: they are in the shared
+     * table, the same on both (until 0.5.44 they were Shimmer3 only, DEV-1690).
      *
      * Names follow the SD-log channel tables in `devices/sdlog/channels.ts` so the
      * streamed and logged copies of the same signal carry the same label. The one
@@ -6719,9 +6723,9 @@
      *   a Shimmer3R.
      * - The alt accel `0x14`-`0x16` qualify — a big-endian `i16` on a Shimmer3, a
      *   left-justified 12-bit value on a Shimmer3R.
-     * - The Shimmer3-only `0x27`/`0x28` qualify, because they resolve to nothing at
-     *   all on a Shimmer3R, so assuming the wrong way either invents a width or
-     *   loses one.
+     * - The Shimmer3R-only `0x38` qualifies, because it resolves to nothing at all
+     *   on a Shimmer3, so assuming the wrong way either invents a width or loses
+     *   one.
      * - The ADC block `0x0D`-`0x13` does **not** qualify: `u16`, little-endian, 2
      *   bytes on both generations, so guessing wrong costs a column heading rather
      *   than a number.
@@ -6794,8 +6798,17 @@
         '4 kHz',
         '8 kHz',
     ];
-    /** REG2 voltage reference (ExGConfigBytesDetails.java:142-143). */
-    const VOLTAGE_REFERENCE_LABELS = ['2.42 V', '4.033 V'];
+    /**
+     * REG2 voltage reference: 2.42 V only. CONFIG2 bit 4 (VREF_4V) would select
+     * 4.033 V, but TI's ADS1292R datasheet SBAS502C allows that only with a 5 V
+     * analog supply (section 8.3.6 "Reference": "When using a 3-V analog supply,
+     * the internal reference must be set to 2.42 V"; the bit is in section
+     * 8.6.1.3, Table 19), and no Shimmer ExG board has one. So the field reads as
+     * 2.42 V whatever the bit holds, and every write clears the bit
+     * ({@link applyExgMustBeBits}); DEV-1692. The Java driver offered both
+     * (ExGConfigBytesDetails.java:142-143), as the SDK did until 0.5.45.
+     */
+    const VOLTAGE_REFERENCE_LABELS = ['2.42 V'];
     /**
      * REG2 test-signal frequency (CONFIG2 bit 0, TEST_FREQ). Setting 1 is a 1 Hz
      * square wave, of amplitude ±(VREFP − VREFN)/2400 from INT_TEST: TI ADS1292R
@@ -6985,6 +6998,12 @@
         rldReferenceSignal: { byteIndex: 9, bitShift: 1, mask: 0x01 },
     };
     /**
+     * Fields locked to one value whatever a bank or a caller holds: they read as
+     * that value and are written as it. `voltageReference` (CONFIG2 bit 4) is the
+     * one, at 0 = 2.42 V (DEV-1692; see {@link VOLTAGE_REFERENCE_LABELS}).
+     */
+    const LOCKED_FIELDS = { voltageReference: 0 };
+    /**
      * Read one register field's raw config value out of a 10-byte bank. Companion
      * to {@link setExgFieldPreserving}; both consult the internal bit-layout table.
      */
@@ -6998,9 +7017,12 @@
      * ORs bits in). This is the primitive the per-knob edit layer builds on: it lets
      * a single knob change exactly its field and leave the rest of the populated
      * bank untouched. Does NOT re-apply the must-be bits — callers do that once
-     * after all field writes (see ./knobs.ts).
+     * after all field writes (see ./knobs.ts). A locked field is written as its
+     * locked value whatever `value` is: `voltageReference` always clears CONFIG2
+     * bit 4 (DEV-1692).
      */
     function setExgFieldPreserving(bank, name, value) {
+        value = LOCKED_FIELDS[name] ?? value;
         const f = FIELDS[name];
         const fieldMask = (f.mask << f.bitShift) & 0xff;
         bank[f.byteIndex] = ((bank[f.byteIndex] & ~fieldMask) | ((value & f.mask) << f.bitShift)) & 0xff;
@@ -7009,6 +7031,9 @@
     // Decode
     // --------------------------------------------------------------------------
     function readField$1(bank, name) {
+        const locked = LOCKED_FIELDS[name];
+        if (locked !== undefined)
+            return locked;
         const f = FIELDS[name];
         return (bank[f.byteIndex] >> f.bitShift) & f.mask;
     }
@@ -7130,16 +7155,28 @@
     // --------------------------------------------------------------------------
     const BIT = (n) => 1 << n;
     /**
-     * Force the ADS1292R "must-be" bits listed in the datasheet, exactly as
-     * ExGConfigBytesDetails.setExgByteArrayConstants (ExGConfigBytesDetails.java:507-525).
-     * Mutates and returns the array.
+     * Clear CONFIG2 bit 4 (VREF_4V) in a 10-byte bank, in place, so the chip runs
+     * at the 2.42 V reference (DEV-1692; see {@link VOLTAGE_REFERENCE_LABELS}).
+     * Every bank this SDK writes, to a unit or to InfoMem, goes through it.
+     */
+    function clearExgVref4V(bank) {
+        bank[1] &= -17 & 0xff;
+        return bank;
+    }
+    /**
+     * Force the ADS1292R "must-be" bits listed in the datasheet, as
+     * ExGConfigBytesDetails.setExgByteArrayConstants (ExGConfigBytesDetails.java:507-525),
+     * and clear CONFIG2 bit 4 (VREF_4V), as the Java driver's version is to under
+     * DEV-1692. Mutates and returns the array.
      */
     function applyExgMustBeBits(bank) {
         // CONFIG1 (0x00): reserved bits 3-6 cleared.
         bank[0] &= ~(BIT(6) | BIT(5) | BIT(4) | BIT(3)) & 0xff;
-        // CONFIG2 (0x80): bit7 must be 1, bit2 must be 0.
+        // CONFIG2 (0x80): bit7 must be 1, bit2 must be 0, and bit4 (VREF_4V) 0: the
+        // 4.033 V reference needs a 5 V analog supply (SBAS502C, section 8.3.6).
         bank[1] |= BIT(7);
         bank[1] &= ~BIT(2) & 0xff;
+        clearExgVref4V(bank);
         // LOFF (0x10): bit4 must be 1, bit1 must be 0.
         bank[2] |= BIT(4);
         bank[2] &= ~BIT(1) & 0xff;
@@ -7155,6 +7192,7 @@
         return bank;
     }
     function writeField(bank, name, value) {
+        value = LOCKED_FIELDS[name] ?? value;
         const f = FIELDS[name];
         bank[f.byteIndex] |= (value & f.mask) << f.bitShift;
     }
@@ -8290,20 +8328,28 @@
      * two chips for the same input.
      */
     /**
-     * The ADS1292R's two reference voltages, selected by `CONFIG2` bit 4
-     * (`VREF_4V`): 0 → 2.42 V, 1 → 4.033 V.
+     * The ADS1292R's reference voltage on every Shimmer ExG board: 2.42 V.
      *
-     * The datasheet rounds these to 2.4 V and 4 V and the chip header follows it
+     * The chip has a second reference, 4.033 V, selected by `CONFIG2` bit 4
+     * (`VREF_4V`; TI ADS1292R datasheet SBAS502C, section 8.6.1.3, Table 19), but
+     * section 8.3.6 "Reference" allows it only with a 5 V analog supply: "When
+     * using a 3-V analog supply, the internal reference must be set to 2.42 V". No
+     * Shimmer ExG board has a 5 V analog supply, so the reference is 2.42 V
+     * whatever the bit says, and every conversion here uses it (DEV-1692). A unit
+     * or an SD file written before the firmware cleared the bit may still hold it;
+     * the register codec reads such a bank as 2.42 V and clears the bit on every
+     * write.
+     *
+     * The datasheet rounds this to 2.4 V and the chip header follows it
      * (`Shimmer_Driver/EXG/ads1292.h:219,235-238`); the Java driver has always used
      * the unrounded 2.42 V in its conversion constants
-     * (`ShimmerObject.java:721-724`), so these are the Java figures — a recording
+     * (`ShimmerObject.java:721-724`), so this is the Java figure — a recording
      * from this SDK and one from Consensys agree to the last decimal.
      *
-     * The firmware's own defaults write `CONFIG2 = 0x80`, i.e. bit 4 clear, so
-     * 2.42 V is what an untouched sensor uses (`Configuration/shimmer_config.c`,
-     * the ECG default set).
+     * Until 0.5.45 this was the pair `[2.42, 4.033]`, and a bank with bit 4 set
+     * was calibrated at 4.033 V.
      */
-    const EXG_VREF_VOLTS = Object.freeze([2.42, 4.033]);
+    const EXG_VREF_VOLTS = 2.42;
     /** The chip's own default gain, assumed when the host has not read the bank. */
     const DEFAULT_GAIN = 6;
     /**
@@ -8324,24 +8370,23 @@
         const setting = readExgField(bank, channel === 1 ? 'ch1Gain' : 'ch2Gain');
         return GAIN_VALUES[setting] ?? UNDEFINED_SETTING_GAIN;
     }
-    /** The reference voltage the bank selects. */
-    function vrefFor(bank) {
-        return EXG_VREF_VOLTS[readExgField(bank, 'voltageReference') === 1 ? 1 : 0];
-    }
     /**
      * The millivolts-per-count factor for one ExG channel.
      *
+     * The reference is always {@link EXG_VREF_VOLTS}, 2.42 V, whatever the bank's
+     * `CONFIG2` bit 4 holds (DEV-1692).
+     *
      * @param bank       That chip's 10-byte register bank, or `null` when the host
-     *   has not read it. With `null` the chip's own defaults are assumed — gain 6,
-     *   2.42 V — which is what the firmware writes and what the Java driver
-     *   hard-codes; a caller that cares should read the bank
-     *   (`Shimmer3RClient.readExgConfig()`) and say so to its user.
+     *   has not read it. With `null` the chip's own default gain, 6, is assumed —
+     *   what the firmware writes and what the Java driver hard-codes; a caller
+     *   that cares should read the bank (`Shimmer3RClient.readExgConfig()`) and say
+     *   so to its user.
      * @param channel    1 or 2.
      * @param resolution Which sample width the sensor bitmap selected.
      */
     function exgChannelMillivoltFactor(bank, channel, resolution) {
         const gain = bank ? gainFor(bank, channel) : DEFAULT_GAIN;
-        const vref = bank ? vrefFor(bank) : EXG_VREF_VOLTS[0];
+        const vref = EXG_VREF_VOLTS;
         return resolution === '24bit'
             ? (vref * 1000) / gain / (2 ** 23 - 1)
             : (vref * 1000) / (2 * gain * (2 ** 15 - 1));
@@ -8358,7 +8403,7 @@
     /** Summarise one chip's bank; the chip defaults when `bank` is `null`. */
     function summariseExgCalibration(bank) {
         return {
-            vrefVolts: bank ? vrefFor(bank) : EXG_VREF_VOLTS[0],
+            vrefVolts: EXG_VREF_VOLTS,
             gainCh1: bank ? gainFor(bank, 1) : DEFAULT_GAIN,
             gainCh2: bank ? gainFor(bank, 2) : DEFAULT_GAIN,
         };
@@ -9362,7 +9407,12 @@
                    its offset. */
                 uncertaintyMs: pending.uncertaintyMs + this._staleAnchorDriftMs(pending.kind, pending.hostMs, at),
                 wrapMarginMs,
-                skewMs: unixMs - at,
+                /* The clock read's own offset, for both kinds (DEV-1693). For an
+                   estimated anchor `unixMs - at` is this same figure, since `unixMs` is
+                   the reading carried forward by the host's elapsed time. For an aligned
+                   one `unixMs` is when the sample was taken and `at` when it arrived, so
+                   `unixMs - at` would come out short by the packet's link delay. */
+                skewMs: Number(rwcTicks) / TICKS_PER_MS - pending.hostMs,
             };
         }
         /**
@@ -10755,9 +10805,10 @@
          */
         PPG: adcChannel,
         /*
-         * Bridge amplifier, Shimmer3 only. Offset and gain are the SR49 board's, held
-         * host-side because the firmware does not know them
-         * (`SensorBridgeAmp.java:315-337`).
+         * Bridge amplifier, on a Shimmer3 and (from 0.5.44, DEV-1690) a Shimmer3R.
+         * Offset and gain are the SR49 board's, held host-side because the firmware
+         * does not know them (`SensorBridgeAmp.java:315-337`); the Java driver uses
+         * the same on both platforms.
          */
         BRIDGE_AMP_HIGH: {
             unit: CHANNEL_UNITS.MILLIVOLTS,
@@ -14592,11 +14643,11 @@
         if (bytes.length < headerLengthBytes) {
             throw new SdLogFormatError('TOO_SMALL', `File is ${bytes.length} bytes but the header alone is ${headerLengthBytes} bytes.`);
         }
-        // Bytes 0-1: sampling divider, LSB-first. Hz = 32768 / divider.
+        // Bytes 0-1: sampling divider, LSB-first. Hz = 32768 / divider: Infinity for
+        // a divider of 0, as ShimmerSDLog reads it, and the records are still read.
+        // An infinite rate sizes no reorder window and no gyro on-the-fly window
+        // (StreamTimeline, gyroOnTheFlyWindow). Refused until 0.5.45 (DEV-1693).
         const rawSamplingDivider = bytes[0] | (bytes[1] << 8);
-        if (rawSamplingDivider === 0) {
-            throw new SdLogFormatError('BAD_HEADER', 'Sampling-rate divider is 0.');
-        }
         const samplingRateHz = SDLOG_CLOCK_FREQ / rawSamplingDivider;
         // Bytes 3-7: enabled sensors, 40-bit LSB-first, with the firmware-specific
         // masking from ShimmerSDLog#parseEnabledDerivedSensorsForMaps.
@@ -14684,6 +14735,9 @@
         // SD file from a BMP581 unit has been decoded and checked against a Consensys
         // export yet.
         const warnings = [];
+        if (rawSamplingDivider === 0) {
+            warnings.push('Sampling-rate divider is 0, so the sampling rate is infinite, as the Java driver reads it; the records are still read.');
+        }
         const pressureField = readPressureSensorField(bytes, hardwareVersion, firmwareId, fwVersion);
         let ruleSensor;
         let ruleSource;
@@ -14748,9 +14802,8 @@
         else {
             channels = buildShimmer3SdLogChannels(enabledSensors, newImu, pressureSensor);
         }
-        if (channels.length === 0) {
-            throw new SdLogFormatError('BAD_HEADER', 'Header enables no data channels.');
-        }
+        // A header that enables no channels is read, as ShimmerSDLog reads it: each
+        // record is a timestamp alone. Refused until 0.5.45 (DEV-1693).
         if (pressureSensor === 'none' &&
             channels.some((c) => c.name === 'PRESSURE' || c.name === 'TEMPERATURE')) {
             warnings.push('Header says no pressure sensor is fitted, but pressure channels are enabled; they are left uncalibrated.');
@@ -18187,7 +18240,8 @@
         // read-modify-write so the byte's other bits (pressure/accel range) survive.
         setBitField(out, layout.idxConfigSetupByte3, BIT_SHIFT.GSR_RANGE, MASK.GSR_RANGE, config.gsrRange);
         setBitField(out, layout.idxConfigSetupByte3, BIT_SHIFT.EXP_POWER, MASK.EXP_POWER, config.expPowerEnabled ? 1 : 0);
-        // EXG register banks (10 bytes each).
+        // EXG register banks (10 bytes each), with CONFIG2 bit 4 clear on both
+        // chips: the reference is 2.42 V (DEV-1692, exgBank).
         setBytes(out, layout.idxExg1, exgBank(config.exg1));
         setBytes(out, layout.idxExg2, exgBank(config.exg2));
         // Bluetooth baud.
@@ -18425,12 +18479,17 @@
         }
         return true;
     }
+    /**
+     * A copy of `bank` at exactly {@link EXG_BANK_LENGTH} bytes, with CONFIG2 bit
+     * 4 (VREF_4V) cleared: the ADS1292R's 4.033 V reference needs a 5 V analog
+     * supply that no Shimmer board has (TI SBAS502C, section 8.3.6), so a bank
+     * parsed from a unit or file that held the bit is written back at 2.42 V
+     * (DEV-1692), as the firmware is to as well.
+     */
     function exgBank(bank) {
-        if (bank.length === EXG_BANK_LENGTH$1)
-            return bank;
         const b = new Uint8Array(EXG_BANK_LENGTH$1);
         b.set(bank.subarray(0, EXG_BANK_LENGTH$1), 0);
-        return b;
+        return clearExgVref4V(b);
     }
     function derivedByte(value, shift) {
         return Number((value >> shift) & 0xffn);
@@ -20599,9 +20658,12 @@
                 return;
             }
             case 'bytes10': {
+                // An ExG bank, written with CONFIG2 bit 4 clear (DEV-1692), as generateInfoMem writes it.
                 const src = value;
+                const bank = new Uint8Array(EXG_BANK_LEN);
                 for (let i = 0; i < EXG_BANK_LEN; i++)
-                    bytes[idx + i] = (src[i] ?? 0) & 0xff;
+                    bank[i] = (src[i] ?? 0) & 0xff;
+                bytes.set(clearExgVref4V(bank), idx);
                 return;
             }
             case 'bytes21': {
@@ -21461,14 +21523,14 @@
      */
     const DATA_RATE_TAIL_BYTES = 24;
     /**
-     * How long the link must stay quiet after a stop before the stream plane
-     * hands it back to commands ({@link Shimmer3RClient} `_drainStreamTail`), and
-     * the longest the drain waits for that. The same values as the Shimmer3
-     * client's stop drain. On a bench Shimmer3R the last packet, the stop's ACK and
-     * the status push that closes a log all arrived within 200 ms of the stop, over
-     * classic Bluetooth and BLE.
+     * The longest a stop waits for its own ACK before it hands the link back to
+     * commands anyway ({@link Shimmer3RClient} `_drainStreamTail`), and how often
+     * it looks for a link reset meanwhile. The same cap as the Shimmer3 client's
+     * stop. On a bench Shimmer3R the last packet, the stop's ACK and the status
+     * push that closes a log all arrived within 200 ms of the stop, over classic
+     * Bluetooth and BLE. Until 0.5.45 the stop ended once the link had been quiet
+     * for 300 ms instead (DEV-1693).
      */
-    const STOP_DRAIN_QUIET_MS = 300;
     const STOP_DRAIN_MAX_MS = 3000;
     const STOP_DRAIN_POLL_MS = 50;
     // ---------------------------------------------------------------------------
@@ -21647,6 +21709,15 @@
              */
             this._streamAligned = false;
             /**
+             * True from when the stream plane opens until the parser first decodes a
+             * packet or drops a byte: until then the buffer starts where the stream
+             * started, which is a packet boundary too. Used only to find a stop's ACK
+             * sent before any packet ({@link _parseBySchema}).
+             */
+            this._streamPristine = false;
+            /** Set by {@link _streamRepliesLength}: the run it measured ends at a stop's ACK. */
+            this._repliesReachStopAck = false;
+            /**
              * CRC bytes the firmware is appending to every message, 0 when off.
              *
              * Host-side mirror of the firmware's `btCrcMode`. There is no command to read
@@ -21736,16 +21807,32 @@
             this._eventFramesPossible = false;
             /** Re-framing accumulator, used only while {@link _reframing}. */
             this._ctrlBuf = new Uint8Array(0);
-            /** Bumped once per inbound chunk, for {@link _drainStreamTail}'s quiet test. */
-            this._rxSeq = 0;
             /** A stop's drain of the stream tail, while one runs; commands wait for it. */
             this._streamTailDrain = null;
             /**
-             * Set only for the last parse of a drained stream tail. The link has gone
-             * quiet, so a reply that ends the buffer ends the transmission, which is as
-             * good as the next packet's preamble for telling where it stops.
+             * Set only for the last parse of a stream tail whose stop's ACK never came
+             * ({@link _drainStreamTail}). Nothing more is coming, so a reply that ends
+             * the buffer ends the transmission, which is as good as the next packet's
+             * preamble for telling where it stops.
              */
             this._streamTailQuiet = false;
+            /**
+             * Where a stop's ACK stands ({@link _stopStreamPlane}): `awaited` from just
+             * before the stop is written, `taken` once the stream parser has found it at
+             * a packet boundary, until {@link _endStreamAtStopAck} ends the stream plane
+             * there. `none` otherwise. See {@link _stopAckDue} for which ACK is the
+             * stop's.
+             */
+            this._stopAck = 'none';
+            /** Wakes {@link _drainStreamTail} when the stop's ACK has ended the stream plane. */
+            this._stopAckWake = null;
+            /**
+             * ACKs owed, while streaming, to commands written without waiting for one
+             * ({@link toggleLed}). The firmware answers commands in order, so the next
+             * ACKs between packets are theirs, and one of them must not be taken for a
+             * stop's that follows them.
+             */
+            this._streamUnclaimedAcks = 0;
             /**
              * How many bytes a STATUS_RESPONSE payload carries: 2 on a Shimmer3R running
              * LogAndStream v1.00.024 or later, 1 on anything else
@@ -22001,7 +22088,6 @@
                 this._emitDisconnect(reason);
             };
             this._handleNotify = (chunk) => {
-                this._rxSeq++;
                 if (this._keepAliveLink !== null)
                     this._lastLinkActivityAt = Date.now();
                 let bytes = chunk;
@@ -22714,6 +22800,9 @@
              * zero, and the command's waiter is failed below. */
             this._expectingAck = 0;
             this._lastAckRemainder = null;
+            // And a stop's ACK, and the ACKs owed to unwaited commands, are the old link's
+            this._stopAck = 'none';
+            this._streamUnclaimedAcks = 0;
             /* And the count of status reads in flight: one stranded on the old link
              * would keep the next link's status pushes from being reported. */
             this._statusReadsInFlight = 0;
@@ -22954,8 +23043,9 @@
             // While a stream is live every byte is schema-defined stream data, whose
             // length this protocol layer cannot know — hand it straight to the parser,
             // which accumulates and so is already fragmentation-proof. The parser also
-            // takes the bare ACKs and NACKs the firmware queues between packets
-            // (`_streamReplyLength`), though no reply with more in it.
+            // takes the bare ACKs and NACKs the firmware queues between packets, status
+            // replies and pushes, and event records (`_streamReplyLength`), though no
+            // other reply with more in it.
             if (this._streaming) {
                 this._appendRx(chunk);
                 this._parseStreamIfPossible();
@@ -23020,14 +23110,39 @@
         }
         /** Run the schema parser if one has been built, swallowing parse errors. */
         _parseStreamIfPossible() {
-            if (!this.schema)
+            if (!this.schema) {
+                this._takeStopAckBeforeAnyPacket();
                 return;
+            }
             try {
                 this._parseBySchema();
             }
             catch (e) {
                 this._log('parseBySchema error:', e);
             }
+        }
+        /**
+         * With no schema to frame packets by, take only what {@link _parseBySchema}
+         * takes at the start of a stream nothing has been parsed from: the replies
+         * there while a stop's ACK is due, and that ACK, which ends the stream
+         * (DEV-1693). Anything else waits, as it always has, for the stop's cap.
+         */
+        _takeStopAckBeforeAnyPacket() {
+            let buf = this._rxBuf;
+            while (this._streaming &&
+                this._streamPristine &&
+                this._stopAckDue() &&
+                buf.length > 0 &&
+                (isAckOrNack(buf[0]) || buf[0] === OPCODES.INSTREAM_CMD_RESPONSE)) {
+                const n = this._streamReplyLength(buf, 0);
+                if (n === NEED_MORE || n === RESYNC)
+                    break;
+                this._takeStreamReply(buf[0], buf.subarray(0, n));
+                buf = buf.subarray(n);
+            }
+            this._rxBuf = buf;
+            if (this._stopAck === 'taken')
+                this._endStreamAtStopAck();
         }
         // ---------------------------------------------------------------------------
         // Configuration commands
@@ -24697,7 +24812,10 @@
          *
          * Ports ShimmerBluetooth.writeEXGConfiguration (:4222-4226) — one 14-byte
          * instruction per chip — with the Shimmer3R-specific oversampling-ratio
-         * injection into REG1 (see {@link _injectOversamplingRatio}).
+         * injection into REG1 (see {@link _injectOversamplingRatio}), and with
+         * CONFIG2 bit 4 (VREF_4V) always sent clear: the 4.033 V reference needs a
+         * 5 V analog supply that no Shimmer board has (TI SBAS502C, section 8.3.6;
+         * DEV-1692), as the Java driver's `writeEXGConfiguration` does.
          *
          * WRITE-SAFETY DEVIATION FROM JAVA: the Java driver fires SET_EXG_REGS and does
          * not verify, relying on a timeout→disconnect failsafe if the write silently
@@ -24726,8 +24844,8 @@
             if (exg1.length !== EXG_BANK_LENGTH || exg2.length !== EXG_BANK_LENGTH) {
                 throw new RangeError(`ExG register banks must be exactly ${EXG_BANK_LENGTH} bytes each, got ${exg1.length}/${exg2.length}.`);
             }
-            const b1 = this._injectOversamplingRatio(exg1);
-            const b2 = this._injectOversamplingRatio(exg2);
+            const b1 = clearExgVref4V(this._injectOversamplingRatio(exg1));
+            const b2 = clearExgVref4V(this._injectOversamplingRatio(exg2));
             await this._writeExpectingAck(buildSetExgRegsCommand(EXG_CHIP1, b1), 1500, link);
             await this._writeExpectingAck(buildSetExgRegsCommand(EXG_CHIP2, b2), 1500, link);
             const readBack = await this._readExgConfig(2000, link);
@@ -25419,8 +25537,11 @@
             this._rxBuf = new Uint8Array(0);
             this._lastTs = 0;
             this._streamAligned = false;
+            this._streamPristine = true;
             this._streamAlignRejects = 0;
             this._crcFailures = 0;
+            this._stopAck = 'none';
+            this._streamUnclaimedAcks = 0;
             /* Framed transports only. A byte stream carries the ACK in the same read as
              * the data and its framer already separates the two, so opening the stream
              * plane early there would route the ACK itself into the stream buffer and
@@ -25437,10 +25558,11 @@
             this._streamAligned = false;
         }
         /**
-         * Stop streaming (STOP_STREAMING_COMMAND 0x20), best-effort: the command goes
-         * out without waiting for the ACK the firmware sends back, and what arrives
-         * after it is parsed as stream data until the link goes quiet
-         * ({@link _stopStreamPlane}).
+         * Stop streaming (STOP_STREAMING_COMMAND 0x20). What arrives after the
+         * command is parsed as stream data until the stop's own ACK, which the stream
+         * parser finds at a packet boundary; the stop ends there, and what follows
+         * the ACK goes to the control plane ({@link _stopStreamPlane}). With no ACK
+         * found, it ends after {@link STOP_DRAIN_MAX_MS} instead.
          *
          * Not waiting for the ACK as a command's reply is deliberate. Stream packets
          * keep arriving for hundreds of ms after the stop, and the framed path routes
@@ -25456,24 +25578,25 @@
          * parser on every link, as `Shimmer3Client.stopStreaming` does, and the ACK
          * and the status push behind it are taken there.
          *
-         * Should the ACK come only after the drain has ended, it is still in flight
-         * when the next command goes out, and `_expectingAck` counts rather than
-         * queues, so it is spent on that command. {@link withoutLeadingAck} is what
-         * keeps that from costing the command its own reply.
+         * Should the ACK come only after the cap has ended the drain, it is still in
+         * flight when the next command goes out, and `_expectingAck` counts rather
+         * than queues, so it is spent on that command. {@link withoutLeadingAck} is
+         * what keeps that from costing the command its own reply.
          */
         async stopStreaming() {
-            this._emitStatus('STOP_STREAM → sending (no ACK wait)…');
+            this._emitStatus('STOP_STREAM → sending; the stream ends at its ACK…');
             await this._stopStreamPlane(OPCODES.STOP_STREAMING_COMMAND, (err) => {
                 if (err)
                     this._emitStatus(`STOP_STREAM write failed: ${err.message}`);
                 else
-                    this._emitStatus('STOP_STREAM command sent (skipped ACK wait).');
+                    this._emitStatus('STOP_STREAM command sent.');
             });
             this._emitStatus('Streaming stopped.');
         }
         /**
-         * Write a stop, `op`, and end the stream plane once the stream's tail has
-         * been drained ({@link _drainStreamTail}), on every link. That once excluded
+         * Write a stop, `op`, and end the stream plane at the stop's ACK, once the
+         * stream's tail before it has been parsed ({@link _drainStreamTail}), on
+         * every link. That once excluded
          * BLE with no CRC, on the view that a notification there is one whole
          * message. It is not: on a bench Shimmer3R the read sent straight after a
          * stop took the status push that ends a log as its own reply, so it reported
@@ -25502,8 +25625,12 @@
                     release = resolve;
                 })
                 : null;
-            if (gate)
+            if (gate) {
                 this._streamTailDrain = gate;
+                /* Before the write, so an ACK that lands while the write is still being
+                   awaited is already looked for. */
+                this._stopAck = 'awaited';
+            }
             try {
                 try {
                     /* A stop sent with no stream running still gets an ACK, which would
@@ -25518,20 +25645,26 @@
                 }
                 if (this._linkGeneration !== link)
                     return;
-                if (gate && this._streaming)
-                    await this._drainStreamTail(link);
-                else
+                if (!gate)
                     this._endStreamPlane();
+                else if (this._streaming)
+                    await this._drainStreamTail(link);
+                // else the stop's ACK came while the write was awaited, and ended the plane
             }
             finally {
                 release();
                 if (gate && this._streamTailDrain === gate)
                     this._streamTailDrain = null;
+                // Not across a link reset, which has cleared it for the next link already
+                if (gate && this._linkGeneration === link)
+                    this._stopAck = 'none';
             }
         }
         /**
-         * Keep parsing what arrives after a stop as stream data until the link has
-         * been quiet for {@link STOP_DRAIN_QUIET_MS}, then end the stream plane.
+         * Keep parsing what arrives after a stop as stream data until the stream
+         * parser finds the stop's ACK at a packet boundary, which ends the stream
+         * plane there ({@link _endStreamAtStopAck}), or until
+         * {@link STOP_DRAIN_MAX_MS} has passed without it (DEV-1693).
          *
          * Packets go on arriving for a while after the stop, and with them the stop's
          * ACK and the status push the firmware sends when the log closes. Ending the
@@ -25541,32 +25674,45 @@
          * behind it: on a bench Shimmer3R the tail began 0xC1, an SD directory
          * listing 2,840 bytes long by its own header, so the push was lost and the
          * next command timed out. The stream parser knows where the packets end, so
-         * it takes the tail instead, as the Shimmer3 client's stop already does.
+         * it takes the tail instead, as the Shimmer3 client's stop does. The bytes
+         * after the stop's ACK are no longer stream, as shimmer-host-core's framer
+         * takes them too, so the parser stops there. Until 0.5.45 the drain ran until the
+         * link had been quiet for 300 ms instead, so a stop always took at least
+         * that long, and a pause in the link longer than that ended it early.
          *
-         * Once quiet, the tail is parsed one last time with {@link _streamTailQuiet}
+         * At the cap, the tail is parsed one last time with {@link _streamTailQuiet}
          * set, so a packet or reply that ends the transmission is taken without the
          * next packet behind it. Whatever is left is discarded. Not across a link
          * reset: that has ended the plane already, and the bytes are the next link's.
+         *
+         * HARDWARE-VERIFY: the stop's ACK ending the stream has been run against a
+         * scripted device only, with no CRC, a 1-byte and a 2-byte CRC, over a byte
+         * stream and BLE-shaped notifications. No Shimmer3R has been stopped
+         * against it.
          */
         async _drainStreamTail(link) {
             const start = Date.now();
-            let seq = this._rxSeq;
-            let quietSince = start;
-            for (;;) {
-                await new Promise((r) => setTimeout(r, STOP_DRAIN_POLL_MS));
-                if (this._linkGeneration !== link)
-                    return;
-                if (this._rxSeq !== seq) {
-                    seq = this._rxSeq;
-                    quietSince = Date.now();
-                }
-                if (Date.now() - quietSince >= STOP_DRAIN_QUIET_MS)
-                    break;
-                if (Date.now() - start >= STOP_DRAIN_MAX_MS) {
-                    this._log('stop drain: the link was still busy after', STOP_DRAIN_MAX_MS, 'ms');
-                    break;
+            const acked = new Promise((resolve) => {
+                this._stopAckWake = resolve;
+            });
+            try {
+                for (;;) {
+                    if (this._linkGeneration !== link)
+                        return;
+                    // The stop's ACK has ended the stream plane (_endStreamAtStopAck)
+                    if (!this._streaming)
+                        return;
+                    if (Date.now() - start >= STOP_DRAIN_MAX_MS)
+                        break;
+                    await Promise.race([acked, new Promise((r) => setTimeout(r, STOP_DRAIN_POLL_MS))]);
                 }
             }
+            finally {
+                this._stopAckWake = null;
+            }
+            this._log('stop drain: no ACK for the stop after', STOP_DRAIN_MAX_MS, 'ms; ending the stream');
+            // From here on an ACK is taken as it was before a stop
+            this._stopAck = 'none';
             this._streamTailQuiet = true;
             try {
                 this._parseStreamIfPossible();
@@ -26206,15 +26352,20 @@
          *
          * With no CRC, a NACK is always bare, because it replaces the whole reply. An
          * ACK is bare when what follows it cannot be a response: the next packet, or
-         * another ACK or NACK.
+         * another ACK or NACK. While a stop's ACK is due ({@link _stopAckDue}), an
+         * ACK is bare whatever follows it but 0x8A, which makes it a status push's
+         * prefix, and one that ends the buffer is taken without waiting for the byte
+         * after it: the stop's ACK ends the stream, so what follows it is the control
+         * plane's and says nothing about it. shimmer-host-core's framer takes a
+         * stop's ACK the same way (DEV-1693).
          *
          * HARDWARE-VERIFY: derived from the firmware source (`ShimBt_sendRsp`, and
          * replies sharing the transmit ring with the packets) and run against a
          * scripted device only. No sensor has been streamed against it with a command
          * in flight, in any CRC mode or over any link.
          */
-        _streamReplyLength(buf, at) {
-            const push = this._streamStatusPushLength(buf, at);
+        _streamReplyLength(buf, at, acksBefore = 0) {
+            const push = this._streamStatusPushLength(buf, at, acksBefore);
             if (push !== RESYNC)
                 return push;
             const op = buf[at];
@@ -26233,11 +26384,52 @@
             }
             if (op === OPCODES.NACK_COMMAND_PROCESSED)
                 return 1;
-            // A last ACK at the end of a drained tail: nothing is coming after it.
+            const stopAckDue = this._stopAckDue(acksBefore);
+            /* A last ACK at the end of a drained tail: nothing is coming after it. Nor
+               after a stop's ACK, so that is taken at once. */
             if (buf.length < at + 2)
-                return this._streamTailQuiet ? 1 : NEED_MORE;
+                return this._streamTailQuiet || stopAckDue ? 1 : NEED_MORE;
             const after = buf[at + 1];
-            return after === OPCODES.DATA_PACKET || isAckOrNack(after) ? 1 : RESYNC;
+            if (after === OPCODES.DATA_PACKET || isAckOrNack(after))
+                return 1;
+            return stopAckDue && after !== OPCODES.INSTREAM_CMD_RESPONSE ? 1 : RESYNC;
+        }
+        /**
+         * Whether the next bare ACK between packets is a stop's: a stop is waiting
+         * for its ACK ({@link _stopStreamPlane}), and no command written before it is
+         * still owed one, counted ({@link _expectingAck}) or not
+         * ({@link _streamUnclaimedAcks}). The firmware answers commands in the order
+         * they arrive, so those ACKs come first.
+         *
+         * @param acksBefore bare ACKs ahead of this one, in a run of replies not yet
+         *   taken, which those commands will claim first
+         */
+        _stopAckDue(acksBefore = 0) {
+            return (this._stopAck === 'awaited' && this._expectingAck + this._streamUnclaimedAcks === acksBefore);
+        }
+        /**
+         * End the stream plane at the stop's ACK, which the stream parser has just
+         * taken at a packet boundary (DEV-1693), and give what came after it to the
+         * control plane: the stream ended with the ACK, so those bytes are replies,
+         * such as the status push that closes a log. Then wake the stop's drain
+         * ({@link _drainStreamTail}), which has nothing left to wait for.
+         */
+        _endStreamAtStopAck() {
+            const rest = this._rxBuf;
+            this._stopAck = 'none';
+            this._endStreamPlane();
+            this._log(rest.length
+                ? `stop: its ACK ended the stream; ${rest.length} byte(s) after it go to the control plane`
+                : 'stop: its ACK ended the stream');
+            if (rest.length) {
+                if (this._reframing)
+                    this._handleUnframedChunk(rest);
+                else
+                    this._handleFramedChunk(rest);
+            }
+            const wake = this._stopAckWake;
+            this._stopAckWake = null;
+            wake?.();
         }
         /**
          * The length of the status push at `buf[at]`, `[ACK][0x8A][0x71][status]` and
@@ -26263,11 +26455,17 @@
          * starts audio recording arrived between two packets about a second in, and
          * the one that ends it in the stop's tail.
          */
-        _streamStatusPushLength(buf, at) {
+        _streamStatusPushLength(buf, at, acksBefore = 0) {
             let i = at;
             if (buf[i] === OPCODES.ACK_COMMAND_PROCESSED) {
-                if (buf.length < i + 2)
-                    return NEED_MORE;
+                /* An ACK that ends the buffer may yet start a push. Not while a stop's
+                   ACK is due on a link with no CRC: it is taken as that ACK instead,
+                   without waiting for the byte after it (_streamReplyLength). */
+                if (buf.length < i + 2) {
+                    return crcTrailerBytes(this._crcMode) === 0 && this._stopAckDue(acksBefore)
+                        ? RESYNC
+                        : NEED_MORE;
+                }
                 i++;
             }
             if (buf[i] !== OPCODES.INSTREAM_CMD_RESPONSE)
@@ -26296,23 +26494,40 @@
                 ? len
                 : RESYNC;
         }
-        /** How many bytes of bare replies run from `buf[at]`, each as {@link _streamReplyLength} measures it. */
+        /**
+         * How many bytes of bare replies run from `buf[at]`, each as
+         * {@link _streamReplyLength} measures it. The run ends at a stop's ACK, which
+         * ends the stream: what follows it is the control plane's
+         * ({@link _endStreamAtStopAck}), and {@link _repliesReachStopAck} says so.
+         */
         _streamRepliesLength(buf, at) {
+            const bareAck = 1 + crcTrailerBytes(this._crcMode);
             let end = at;
+            let acks = 0;
+            this._repliesReachStopAck = false;
             for (;;) {
-                const n = this._streamReplyLength(buf, end);
+                const n = this._streamReplyLength(buf, end, acks);
                 if (n === NEED_MORE)
                     return NEED_MORE;
                 if (n === RESYNC)
                     return end - at;
+                if (buf[end] === OPCODES.ACK_COMMAND_PROCESSED && n === bareAck) {
+                    if (this._stopAckDue(acks)) {
+                        this._repliesReachStopAck = true;
+                        return end + n - at;
+                    }
+                    acks++;
+                }
                 end += n;
             }
         }
         /**
          * Hand a bare ACK or NACK found between stream packets to the command waiting
          * for it, as {@link _handleFramedChunk} does with one that arrives on its own.
-         * An ACK that no command is counting on is dropped, such as the one for
-         * {@link toggleLed}, which does not wait for it while streaming.
+         * An ACK goes first to a command waiting for it, then to one sent without
+         * waiting ({@link toggleLed} while streaming), then to STOP_STREAMING while
+         * {@link _stopStreamPlane} awaits it; one that none of them is counting on is
+         * dropped.
          */
         _takeStreamReply(op, frame) {
             /* Frames held while a Shimmer3's anchor settles came before this reply,
@@ -26320,16 +26535,20 @@
                seen ahead of the samples it followed. The stream is placed by the
                fastest packet so far. */
             this._streamHold.release();
-            /* A status push, whose ACK prefix acknowledges no command: reported as an
-               idle one is, and never counted against a command waiting for its ACK. */
+            /* A status: the answer to a status read in flight, or else a push, whose
+               ACK prefix acknowledges no command. A push is reported as an idle one
+               is, and never counted against a command waiting for its ACK. */
             const msg = frame ? withoutLeadingAck(frame) : null;
             if (frame &&
                 msg &&
                 msg.length >= 2 &&
                 msg[0] === OPCODES.INSTREAM_CMD_RESPONSE &&
                 msg[1] === OPCODES.STATUS_RESPONSE) {
-                const trailer = crcTrailerBytes(this._crcMode);
-                this._maybeEmitDeviceStatus(frame.subarray(0, frame.length - trailer));
+                const status = frame.subarray(0, frame.length - crcTrailerBytes(this._crcMode));
+                if (this._statusReadsInFlight > 0)
+                    this._takeStreamStatusReply(status);
+                else
+                    this._maybeEmitDeviceStatus(status);
                 return;
             }
             if (op === OPCODES.INSTREAM_CMD_RESPONSE) {
@@ -26343,14 +26562,67 @@
                 this._emitTemp(new Uint8Array([op]));
                 return;
             }
-            if (this._expectingAck <= 0) {
-                this._log('ACK between stream packets, with no command waiting for it; dropped');
+            if (this._expectingAck > 0) {
+                this._log('ACK between stream packets (expected)');
+                this._expectingAck--;
+                this._lastAckRemainder = null;
+                this._emitTemp(new Uint8Array([op]));
                 return;
             }
-            this._log('ACK between stream packets (expected)');
-            this._expectingAck--;
-            this._lastAckRemainder = null;
-            this._emitTemp(new Uint8Array([op]));
+            if (this._streamUnclaimedAcks > 0) {
+                // toggleLed's, which nothing waits for while streaming
+                this._streamUnclaimedAcks--;
+                this._log('ACK between stream packets for a command that does not wait for it');
+                return;
+            }
+            if (this._stopAck === 'awaited') {
+                // the stream ends here; _parseBySchema stops at it and hands the rest on
+                this._stopAck = 'taken';
+                this._log("ACK between stream packets: the stop's");
+                return;
+            }
+            this._log('ACK between stream packets, with no command waiting for it; dropped');
+        }
+        /**
+         * Hand a status found between stream packets to the {@link getStatus} in
+         * flight, as {@link _handleFramedChunk} hands over one that arrives in a
+         * notification of its own.
+         *
+         * The firmware answers GET_STATUS with `[ACK][0x8A][0x71][status]`, staging
+         * the ACK at the front of the reply whatever the in-stream ACK prefix is set
+         * to (`ShimBt_processCmd`, `Comms/shimmer_bt_uart.c`). A push with the prefix
+         * on is the same bytes, so while a read is in flight the first status to land
+         * is taken as its answer, as it is over BLE. Before this, the stream parser
+         * gave every status to the push path, which drops one while a read is in
+         * flight because it is that read's answer, and nothing handed it to the read:
+         * over a byte stream, or with a link CRC on, a status read while streaming
+         * failed with "ACK timeout" although its reply had arrived (DEV-1698).
+         *
+         * An ACK in front, while a command waits for one, is the read's ACK, and the
+         * status behind it goes over as that ACK's remainder, synchronously, as
+         * {@link _waitForAck} expects. Otherwise the read has had its ACK already, so
+         * the status goes to its {@link _waitForInstreamResponse}.
+         *
+         * Run on a Shimmer3R (LogAndStream v1.01.030, 51.2 Hz) over classic
+         * Bluetooth and BLE, with no CRC, a 1-byte and a 2-byte CRC, three reads in
+         * each: every read answered, in 7 to 127 ms, with no packet lost.
+         *
+         * @param status the whole message, CRC stripped, ACK prefix or not
+         */
+        _takeStreamStatusReply(status) {
+            let rsp = status;
+            if (status[0] === OPCODES.ACK_COMMAND_PROCESSED && this._expectingAck > 0) {
+                this._log('Status reply between stream packets (expected)');
+                this._expectingAck--;
+                rsp = status.slice(1);
+                this._lastAckRemainder = rsp;
+                this._emitTemp(new Uint8Array([OPCODES.ACK_COMMAND_PROCESSED]));
+                // Taken with the ACK, as a reply coalesced behind one always is
+                if (this._lastAckRemainder === null)
+                    return;
+                this._lastAckRemainder = null;
+            }
+            this._emitTemp(withoutLeadingAck(rsp));
         }
         _parseBySchema() {
             const sch = this.schema;
@@ -26376,9 +26648,12 @@
                  * reply to a command sent mid-stream lands between two of them. Taken
                  * here only where a boundary is known, after a packet or another reply,
                  * and never from bytes the parser has yet to place, which could be
-                 * anything. A packet with replies behind it, below, leaves them here. */
+                 * anything. A packet with replies behind it, below, leaves them here.
+                 * The start of a stream that nothing has been parsed from is a boundary
+                 * too, for a stop's ACK that comes before any packet. */
+                const atBoundary = this._streamAligned || (this._streamPristine && frames === 0 && drops === 0);
                 if (this._streaming &&
-                    this._streamAligned &&
+                    (this._streamAligned || (atBoundary && this._stopAckDue())) &&
                     (isAckOrNack(buf[0]) || buf[0] === OPCODES.INSTREAM_CMD_RESPONSE)) {
                     const n = this._streamReplyLength(buf, 0);
                     if (n === NEED_MORE)
@@ -26386,6 +26661,9 @@
                     if (n !== RESYNC) {
                         this._takeStreamReply(buf[0], buf.subarray(0, n));
                         buf = buf.subarray(n);
+                        // the stop's ACK ends the stream; what follows it is not stream data
+                        if (this._stopAck === 'taken')
+                            break;
                         continue;
                     }
                 }
@@ -26401,6 +26679,7 @@
                  * timestamp has to pass the test below. */
                 let next = wireBytes;
                 let vouched = false;
+                this._repliesReachStopAck = false;
                 if (this._streaming &&
                     buf[0] === preamble &&
                     buf.length > wireBytes &&
@@ -26423,12 +26702,14 @@
                 /* The last parse of a drained tail (_streamTailQuiet): a packet at a
                    known boundary with nothing behind it, or only replies running exactly
                    to the end, ends the transmission. There is no next packet to test its
-                   timestamp against, and none is coming. */
+                   timestamp against, and none is coming. Nor behind a stop's ACK, which
+                   ends the transmission as surely (DEV-1693): a packet at a known
+                   boundary with replies behind it that run to that ACK is taken at once,
+                   whatever follows the ACK, which is the control plane's. */
                 if (!vouched &&
-                    this._streamTailQuiet &&
-                    this._streamAligned &&
                     buf[0] === preamble &&
-                    next === buf.length) {
+                    ((this._streamTailQuiet && this._streamAligned && next === buf.length) ||
+                        (atBoundary && this._repliesReachStopAck))) {
                     vouched = true;
                 }
                 if (!vouched && buf.length < Math.max(wireBytes * 2, next + 1 + tsBytes))
@@ -26588,11 +26869,14 @@
                 }
             }
             this._rxBuf = buf;
+            this._streamPristine = this._streamPristine && frames === 0 && drops === 0;
             if (drops && drops % 512 === 0)
                 this._lastTs = 0;
             if (this.debug && (frames || drops)) {
                 this._log(`parse: frames=${frames}, drops=${drops}, leftover=${this._rxBuf.length}`);
             }
+            if (this._stopAck === 'taken')
+                this._endStreamAtStopAck();
         }
         // ---------------------------------------------------------------------------
         // Low-level transport helpers
@@ -26960,10 +27244,11 @@
          * cached once read, so this costs a round trip each once per link, and
          * nothing once the width is known.
          *
-         * Not while streaming. Both replies would have to get past the stream parser,
-         * and a status read there does without the width: over BLE its reply shares
-         * a notification with the ACK, and a byte stream hands every byte to the
-         * stream parser anyway.
+         * Not while streaming. Both replies would have to get past the stream parser.
+         * Over BLE with no CRC a status read there does without the width, since its
+         * reply shares a notification with the ACK. Elsewhere the stream parser
+         * needs it to find where the reply ends, and {@link getStatus} refuses
+         * without it.
          *
          * A read that fails leaves the width unknown, and its error is returned for
          * {@link getStatus} to decide what that costs. The next status read tries
@@ -27167,7 +27452,16 @@
          * would reach {@link onDeviceStatus} as a push when the next command's
          * reply arrived. Over BLE without a CRC each reply arrives whole, so the
          * status is read anyway, and a one-byte answer is accepted because it may be
-         * complete. So it is while streaming, when the versions are not read.
+         * complete.
+         *
+         * While streaming the versions are not read, since their replies would have
+         * to get past the stream parser. The reply lands between two packets, and
+         * the stream parser hands it over. Over BLE without a CRC that works with the
+         * width unknown, as above. On a link that splits replies by length the
+         * parser needs the width to find where the reply ends, so there, if the
+         * versions were not read before the stream started, this rejects at once and
+         * sends nothing. Setting a link CRC reads them, so in practice that is a
+         * byte stream with no CRC.
          */
         async getStatus() {
             if (!this._transport)
@@ -27185,6 +27479,13 @@
                 throw new Error(`Cannot read the status: reading the versions that set its length failed ` +
                     `(${unlearnt.message}), and without them this link cannot tell where a status ` +
                     `reply ends.`);
+            }
+            if (this._streaming && this._statusPayloadBytes === null && this._reframing) {
+                /* The reply would be lost to the stream parser, with the packet in
+                 * front of it, and the read would time out (DEV-1698). */
+                throw new Error('Cannot read the status while streaming: the versions that set its length were not ' +
+                    'read before the stream started, and without them this link cannot tell where a ' +
+                    'status reply ends. Read them (readDeviceVersion, readFwVersion) before starting it.');
             }
             // Claimed before the write, not after the ACK: the reply can arrive while
             // this method is still between awaits, and it must not be mistaken for an
@@ -27790,8 +28091,19 @@
             if (!this._transport)
                 throw new Error('Not connected (RX missing)');
             const cmd = new Uint8Array([OPCODES.TOGGLE_LED_COMMAND]);
+            // after any stop in progress, so its ACK is not counted against the stop's
+            await this._afterStopDrain();
             if (this._streaming) {
-                await this._write(cmd);
+                /* Its ACK lands between packets, ahead of a stop's sent after it: counted,
+                   so the stream parser does not take it for the stop's (DEV-1693). */
+                this._streamUnclaimedAcks++;
+                try {
+                    await this._write(cmd);
+                }
+                catch (e) {
+                    this._streamUnclaimedAcks = Math.max(0, this._streamUnclaimedAcks - 1);
+                    throw e;
+                }
                 this._emitStatus('TOGGLE_LED written (no ACK wait — streaming)');
                 return;
             }
@@ -29264,6 +29576,13 @@
         TIMESTAMP_FMT: 'u24',
     });
 
+    /**
+     * How long {@link Shimmer3Client.stopStreaming} waits for the stop's ACK before
+     * it ends the stream without it, as Shimmer3RClient's stop does (DEV-1693).
+     */
+    const STOP_ACK_MAX_MS = 3000;
+    /** How often that wait looks for a link reset. */
+    const STOP_ACK_POLL_MS = 50;
     // ---------------------------------------------------------------------------
     // Shimmer3Client
     // ---------------------------------------------------------------------------
@@ -29336,6 +29655,21 @@
             this._rxSeq = 0;
             /** While true, {@link _handleNotify} only accumulates; a drain loop owns `_rxBuf`. */
             this._drainingResidual = false;
+            /**
+             * STOP_STREAMING's ACK, while {@link stopStreaming} waits for it: `awaited`
+             * from before the stop is written until the stream parser takes it at a
+             * packet boundary (`taken`, which ends the stream there) or the cap ends the
+             * wait (DEV-1693).
+             */
+            this._stopAck = 'none';
+            /** Wakes {@link _awaitStopAck} once the stop's ACK has ended the stream. */
+            this._stopAckWake = null;
+            /**
+             * Whether the stream buffer starts at a packet boundary: where the stream
+             * started, or straight after a decoded packet or a reply taken there. Used
+             * only to find a stop's ACK ({@link _parseStream}).
+             */
+            this._streamAtBoundary = false;
             /** Number of {@link _waitForResponse} calls currently awaiting an INQUIRY_RESPONSE. */
             this._awaitInq = 0;
             /**
@@ -29464,7 +29798,9 @@
              * **Only fires while idle.** Once streaming, every inbound byte belongs to
              * the stream parser, which cannot tell a push from sample bytes and skips it
              * while resynchronising. Do not rely on this callback to notice that a
-             * recording stopped mid-stream.
+             * recording stopped mid-stream. The one exception is a stop's tail: while
+             * {@link stopStreaming} waits for its ACK, a push at a packet boundary is
+             * reported, before the ACK or after it (DEV-1693).
              *
              * HARDWARE-VERIFY: exercised against a scripted device only. No Shimmer3 has
              * pushed a status to it.
@@ -29765,6 +30101,8 @@
             this._rxBuf = new Uint8Array(0);
             this._streaming = false;
             this._streamStarting = false;
+            this._stopAck = 'none';
+            this._streamAtBoundary = false;
             /* A status or battery read stranded on the old link is failed below, and
              * owes nothing on the next: left set, this hid the next link's first
              * status push from onDeviceStatus. */
@@ -30292,8 +30630,11 @@
         }
         /**
          * Write both ExG chips' 10-byte register banks (SET_EXG_REGS ×2), then read
-         * them back and verify. The banks go out verbatim — the oversampling-ratio
-         * injection is Shimmer3R-only.
+         * them back and verify. The banks go out as given but for CONFIG2 bit 4
+         * (VREF_4V), which is always sent clear: the 4.033 V reference needs a 5 V
+         * analog supply that no Shimmer board has (TI SBAS502C, section 8.3.6;
+         * DEV-1692), as the Java driver's `writeEXGConfiguration` does. The
+         * oversampling-ratio injection is Shimmer3R-only.
          *
          * WRITE-SAFETY DEVIATION FROM JAVA: Java applies SET_EXG_REGS immediately and
          * does not verify, relying on a timeout→disconnect failsafe
@@ -30319,8 +30660,8 @@
             if (exg1.length !== EXG_BANK_LENGTH || exg2.length !== EXG_BANK_LENGTH) {
                 throw new RangeError(`ExG register banks must be exactly ${EXG_BANK_LENGTH} bytes each, got ${exg1.length}/${exg2.length}.`);
             }
-            const b1 = new Uint8Array(exg1);
-            const b2 = new Uint8Array(exg2);
+            const b1 = clearExgVref4V(new Uint8Array(exg1));
+            const b2 = clearExgVref4V(new Uint8Array(exg2));
             await this._writeExpectingAck(buildSetExgRegsCommand(EXG_CHIP1, b1), SHIMMER3_DEFAULTS.ACK_TIMEOUT_MS, link);
             await this._writeExpectingAck(buildSetExgRegsCommand(EXG_CHIP2, b2), SHIMMER3_DEFAULTS.ACK_TIMEOUT_MS, link);
             const readBack = await this._readExgConfig(SHIMMER3_DEFAULTS.RESPONSE_TIMEOUT_MS, link);
@@ -30973,6 +31314,9 @@
             }
             this._streaming = true;
             this._streamStarting = false;
+            // The control drain stopped at the first packet's preamble: a boundary
+            this._streamAtBoundary = true;
+            this._stopAck = 'none';
             // Bytes that arrived after the ACK are the first data — parse them now.
             this._parseStream();
             // onStreamFrame may have ended the link: a stream that has gone is not started
@@ -30980,40 +31324,83 @@
             this._emitStatus('START_STREAMING ACK received; frames should follow.');
             this._link.throwIfReset(link, gone);
         }
+        /**
+         * Stop streaming (STOP_STREAMING_COMMAND 0x20).
+         *
+         * In-flight stream packets keep arriving for hundreds of ms after the stop.
+         * Flipping to control mode at once would let them hit {@link _drainControl},
+         * where a stray 0xFE fabricates a NACK and a stray 0x02 swallows real bytes,
+         * ACKs included. So the stream parser keeps the tail until the stop's own
+         * ACK, which it takes at a packet boundary: the stream ends there, and what
+         * follows the ACK goes to the control plane (DEV-1693). A status push at a
+         * boundary in that tail is reported, whether before the ACK or after it, and
+         * its leading ACK is never taken for the stop's. With no ACK found within
+         * {@link STOP_ACK_MAX_MS}, the stream ends then and the rest is discarded.
+         * shimmer-host-core's framer takes a stop's ACK the same way. Until 0.5.45
+         * the tail ran until the link had been quiet for 300 ms instead, so a stop
+         * always took at least that long, and the last packet, with no preamble
+         * behind it, was discarded.
+         *
+         * Not streaming (quiescing a device left streaming unattended, say), the
+         * bytes are only accumulated until the link has been quiet for 300 ms, and
+         * then discarded, as before.
+         *
+         * None of it once the link has been reset, before the wait or during it: the
+         * reset has already left the stream and emptied the buffer, and what arrives
+         * from then on is the next link's to parse.
+         *
+         * HARDWARE-VERIFY: the stop's ACK ending the stream has been run against a
+         * scripted device only. No Shimmer3 has been stopped against it, over
+         * classic Bluetooth or BLE.
+         */
         async stopStreaming() {
             const link = this._link.current;
-            this._emitStatus('STOP_STREAMING → sending, then draining residual stream…');
+            const streaming = this._streaming;
+            this._emitStatus(streaming
+                ? 'STOP_STREAMING → sending; the stream ends at its ACK…'
+                : 'STOP_STREAMING → sending, then draining residual stream…');
+            // Before the write, so an ACK that lands while it is awaited is looked for
+            if (streaming)
+                this._stopAck = 'awaited';
             try {
                 await this._write(new Uint8Array([OPCODES.STOP_STREAMING_COMMAND]), link);
             }
             catch (err) {
                 this._emitStatus(`STOP_STREAMING write failed: ${err.message}`);
             }
-            // In-flight stream packets keep arriving for hundreds of ms after STOP.
-            // Flipping to control mode instantly would let residual data hit
-            // _drainControl, where a stray 0xFE fabricates a NACK and a stray 0x02
-            // swallows real bytes (including ACKs). Keep the stream parser active while
-            // draining (or accumulate-only if we weren't in streaming mode — e.g.
-            // quiescing a device left streaming unattended), and only re-enable the
-            // control plane once the pipe has been quiet for ~300 ms.
-            //
-            // None of it once the link has been reset, before the drain or during it:
-            // the reset has already left the stream and emptied the buffer, and what
-            // arrives from then on is the next link's to parse.
             if (!this._link.isCurrent(link))
                 return;
             this._streamStarting = false;
-            if (!this._streaming)
+            if (streaming) {
+                try {
+                    await this._awaitStopAck(link);
+                }
+                finally {
+                    // Not across a link reset, which has cleared it for the next link already
+                    if (this._link.isCurrent(link))
+                        this._stopAck = 'none';
+                }
+                if (!this._link.isCurrent(link))
+                    return;
+                if (!this._streaming) {
+                    // Its ACK ended the stream (_endStreamAtStopAck)
+                    this._emitStatus('Streaming stopped.');
+                    return;
+                }
+                this._log('stop: no ACK for the stop after', STOP_ACK_MAX_MS, 'ms; ending the stream');
+            }
+            else {
                 this._drainingResidual = true;
-            try {
-                await this._drainQuiescent(300, 3000, link);
+                try {
+                    await this._drainQuiescent(300, 3000, link);
+                }
+                finally {
+                    if (this._link.isCurrent(link))
+                        this._drainingResidual = false;
+                }
+                if (!this._link.isCurrent(link))
+                    return;
             }
-            finally {
-                if (this._link.isCurrent(link))
-                    this._drainingResidual = false;
-            }
-            if (!this._link.isCurrent(link))
-                return;
             if (this._rxBuf.length) {
                 this._log('stop drain: discarding', this._rxBuf.length, 'residual byte(s)');
             }
@@ -31027,18 +31414,64 @@
             this._emitStatus('Streaming stopped.');
         }
         /**
+         * Resolve once the stop's ACK has ended the stream ({@link _endStreamAtStopAck}),
+         * after {@link STOP_ACK_MAX_MS} without it, or once `link` has been reset.
+         */
+        async _awaitStopAck(link) {
+            const start = Date.now();
+            const acked = new Promise((resolve) => {
+                this._stopAckWake = resolve;
+            });
+            try {
+                while (this._link.isCurrent(link) &&
+                    this._streaming &&
+                    Date.now() - start < STOP_ACK_MAX_MS) {
+                    await Promise.race([acked, new Promise((r) => setTimeout(r, STOP_ACK_POLL_MS))]);
+                }
+            }
+            finally {
+                this._stopAckWake = null;
+            }
+        }
+        /**
+         * End the stream at the stop's ACK, which {@link _parseStream} has just taken
+         * at a packet boundary, and give what came after it to the control plane: the
+         * stream ended with the ACK, so those bytes are replies, such as a status
+         * push. Then wake {@link _awaitStopAck}.
+         */
+        _endStreamAtStopAck() {
+            const link = this._link.current;
+            this._stopAck = 'none';
+            // A stream stopped inside its first half-second still gives out what it held
+            this._streamHold.release();
+            if (!this._link.isCurrent(link))
+                return;
+            this._streaming = false;
+            this._log(this._rxBuf.length
+                ? `stop: its ACK ended the stream; ${this._rxBuf.length} byte(s) after it go to the control plane`
+                : 'stop: its ACK ended the stream');
+            if (this._rxBuf.length)
+                this._drainControl();
+            const wake = this._stopAckWake;
+            this._stopAckWake = null;
+            wake?.();
+        }
+        /**
          * Resolve once no bytes have arrived for `quietMs` (checked every 50 ms via
          * the `_rxSeq` counter bumped in {@link _handleNotify}), or `maxMs` overall,
          * or once `link` has been reset: the bytes arriving after that are the next
          * link's, and they would keep a drain of the old one going.
          *
-         * HEURISTIC (hardware QA, please probe): the Shimmer3 streaming protocol has
-         * no end-of-stream handshake — STOP_STREAMING is ACKed but the firmware does
-         * not signal when the last data frame has been flushed over RFCOMM. Draining
-         * "until quiet" is therefore best-effort: the 300 ms quiet window / 3 s cap
-         * are tuned guesses, not protocol guarantees. Too short and a late residual
-         * frame leaks into the next command's control parsing; too long and stop()
-         * stalls. Values may need adjusting against real BT latency/buffering.
+         * Used where no stream is being parsed: before a start, and for a stop sent
+         * with no stream running. A running stream's stop ends at its ACK instead
+         * ({@link stopStreaming}).
+         *
+         * HEURISTIC (hardware QA, please probe): with nothing parsing the bytes, the
+         * end of a stray stream can only be judged by the link going quiet, so the
+         * 300 ms quiet window / 3 s cap are tuned guesses, not protocol guarantees.
+         * Too short and a late residual frame leaks into the next command's control
+         * parsing; too long and the caller stalls. Values may need adjusting against
+         * real BT latency/buffering.
          */
         async _drainQuiescent(quietMs, maxMs, link) {
             const start = Date.now();
@@ -31070,19 +31503,62 @@
         // identical to Shimmer3R (ShimmerObject#interpretDataPacketFormat), so this
         // follows the same double-preamble sync as Shimmer3RClient.
         _parseStream() {
-            if (!this.schema)
-                return;
             const sch = this.schema;
+            // With no schema, packets cannot be framed: only a stop's ACK before any is found
+            if (!sch && this._stopAck !== 'awaited')
+                return;
             /* onStreamFrame runs synchronously, and a handler that disconnects or
                reconnects resets the link between frames. What is left is the old
                link's: decode none of it, and leave the next link's buffer alone. */
             const link = this._link.current;
-            const preamble = sch.dataPreambleByte;
-            const frameBytes = sch.frameBytes >>> 0;
-            const tsBytes = sch.timestampFmt === 'u16' ? 2 : 3;
+            const preamble = sch?.dataPreambleByte ?? 0;
+            const frameBytes = sch ? sch.frameBytes >>> 0 : 0;
+            const tsBytes = sch?.timestampFmt === 'u16' ? 2 : 3;
             let buf = this._rxBuf;
-            while (buf.length >= frameBytes * 2) {
-                if (buf[0] === preamble && buf[frameBytes] === preamble) {
+            for (;;) {
+                /* A stop's tail (DEV-1693). While the stop waits for its ACK, an ACK at
+                   a packet boundary is that ACK, or the prefix of a status push,
+                   [ACK][0x8A][0x71][status], which is reported and never taken for it.
+                   An ACK that ends what has arrived is the stop's, without waiting for
+                   the byte after it: the stream ends at the stop's ACK, so what follows
+                   is the control plane's. shimmer-host-core's framer does the same. */
+                const stopTail = this._stopAck === 'awaited' && this._streamAtBoundary;
+                if (stopTail && buf.length > 0 && buf[0] === ACK) {
+                    if (buf.length >= 2 && buf[1] === OPCODES.INSTREAM_CMD_RESPONSE) {
+                        if (buf.length < 3)
+                            break;
+                        if (buf[2] !== OPCODES.STATUS_RESPONSE) {
+                            // An in-stream reply nothing asked for: resync past it
+                            buf = buf.subarray(1);
+                            this._streamAtBoundary = false;
+                            continue;
+                        }
+                        const pushBytes = 3 + SHIMMER3_STATUS_PAYLOAD_BYTES;
+                        if (buf.length < pushBytes)
+                            break;
+                        // The frames held while the anchor settles came before it, and go out first
+                        this._streamHold.release();
+                        if (!this._link.isCurrent(link))
+                            return;
+                        this._maybeEmitDeviceStatus(buf.subarray(1, pushBytes));
+                        if (!this._link.isCurrent(link))
+                            return;
+                        buf = buf.subarray(pushBytes);
+                        continue;
+                    }
+                    buf = buf.subarray(1);
+                    this._stopAck = 'taken';
+                    break;
+                }
+                if (!sch)
+                    break;
+                /* A packet at a boundary with an ACK behind it, in a stop's tail: the ACK
+                   says where the packet ends, so it is taken without the next preamble,
+                   which may never come. Until 0.5.45 the last packet was discarded. */
+                const endsAtAck = stopTail && buf.length > frameBytes && buf[frameBytes] === ACK;
+                if (buf.length < frameBytes * 2 && !endsAtAck)
+                    break;
+                if (buf[0] === preamble && (buf[frameBytes] === preamble || endsAtAck)) {
                     try {
                         const frame = buf.subarray(0, frameBytes);
                         let cursor = 1;
@@ -31140,6 +31616,7 @@
                         if (!this._link.isCurrent(link))
                             return;
                         buf = buf.subarray(frameBytes);
+                        this._streamAtBoundary = true;
                     }
                     catch (e) {
                         // A handler that ended the link and then threw: the rest is the old link's too
@@ -31147,12 +31624,16 @@
                             return;
                         this._log('frame decode error → sliding 1 byte', e.message);
                         buf = buf.subarray(1);
+                        this._streamAtBoundary = false;
                     }
                     continue;
                 }
                 buf = buf.subarray(1); // resync
+                this._streamAtBoundary = false;
             }
             this._rxBuf = buf.length ? new Uint8Array(buf) : new Uint8Array(0);
+            if (this._stopAck === 'taken')
+                this._endStreamAtStopAck();
         }
         /**
          * Give one decoded frame to {@link onStreamFrame}, its wall-clock time moved
@@ -33565,6 +34046,43 @@
     /** The boards a rule accepts on a generation; all of them when it is not known. */
     const boardsFor = (rule, generation) => (generation && rule.boardsByGeneration?.[generation]) || rule.boards;
     /**
+     * The Shimmer3R boards that carry both the ADXL371 high-g accelerometer and the
+     * LIS3MDL alternative magnetometer: the boards both of the Java driver's
+     * `ShimmerObject.isShimmer3RwithHighGAccelSupport` and
+     * `isShimmer3RwithAltMagSupport` list (shimmer-host-core `has_alt_parts_board`
+     * agrees).
+     */
+    const SHIMMER3R_ALT_PARTS_BOARDS = Object.freeze([
+        [SR_BOARD.PROTO3_DELUXE, 4, 0],
+        [SR_BOARD.BRIDGE_AMP_UNIFIED, 4, 0],
+        [SR_BOARD.GSR_UNIFIED, 6, 0],
+        [SR_BOARD.GSR_UNIFIED, 7, 0],
+        [SR_BOARD.GSR_UNIFIED, 7, 1],
+        [SR_BOARD.GSR_UNIFIED, 8, 0],
+        [SR_BOARD.EXG_UNIFIED, 7, 0],
+        [SR_BOARD.EXG_UNIFIED, 7, 1],
+        [SR_BOARD.EXG_UNIFIED, 8, 0],
+    ]);
+    /** The board ids those lists name, for a host that knows the id alone. */
+    const SHIMMER3R_ALT_PARTS_BOARD_IDS = Object.freeze([
+        SR_BOARD.IMU,
+        SR_BOARD.PROTO3_DELUXE,
+        SR_BOARD.BRIDGE_AMP_UNIFIED,
+        SR_BOARD.GSR_UNIFIED,
+        SR_BOARD.EXG_UNIFIED,
+    ]);
+    /**
+     * Why a Shimmer3 is offered neither alternative sensor. The Java driver lists
+     * both for a Shimmer4 only (`SensorMPU9150`/`SensorMPU9250`,
+     * `listOfCompatibleVersionInfoShimmer4`) and turns them off on a Shimmer3 at
+     * every write (`sensorMapCheckandCorrectHwDependencies`), and Consensys shows
+     * neither; shimmer-host-core does the same. The Shimmer3 firmware does sample
+     * its 9-axis chip there (`LogAndStream_Shimmer3/i2c.c`), but no Shimmer host
+     * offers it, and before v1.01.012 doing so on an MPU9x50 board could wedge the
+     * I2C bus (DEV-1376).
+     */
+    const SHIMMER3_NO_ALT_SENSORS = 'the Java driver and Consensys offer it on a Shimmer4 only, and turn it off on a Shimmer3';
+    /**
      * What board and platform each sensor needs.
      *
      * Drawn from the Java driver's `mListOfCompatibleVersionInfo`
@@ -33591,11 +34109,40 @@
         },
         SENSOR_BRIDGE_AMP: {
             boards: [SR_BOARD.BRIDGE_AMP, SR_BOARD.BRIDGE_AMP_UNIFIED],
-            // Shimmer3 only: the Shimmer3R channel table has no bridge-amplifier
-            // channel at all, so the firmware cannot stream one.
-            generations: ['shimmer3'],
+            // A Shimmer3R takes the SR49 from revision 3: listOfCompatibleVersionInfoBrAmp
+            // lists svoShimmer3RBrAmpUnifiedLogAndStream (Configuration.java, SR49,
+            // NEW_IMU_EXP_REV.BRIDGE_AMP = 3), and the Shimmer3R firmware streams
+            // STRAIN_HIGH/STRAIN_LOW from the ADS7028 (Core/Src/spi.c). Until 0.5.44
+            // this was Shimmer3 only (DEV-1690); shimmer-host-core `BRIDGE_BOARDS` agrees.
+            boardsByGeneration: { shimmer3r: [SR_BOARD.BRIDGE_AMP_UNIFIED] },
+            minRevisionByGeneration: { shimmer3r: { [SR_BOARD.BRIDGE_AMP_UNIFIED]: 3 } },
+            generations: ['shimmer3', 'shimmer3r'],
             gate: 'block',
-            needs: 'a Bridge Amplifier+ board (SR8 or SR49) on a Shimmer3',
+            needs: 'a Bridge Amplifier+ board (SR8 or SR49 on a Shimmer3, SR49-3 or later on a Shimmer3R)',
+        },
+        SENSOR_ACCEL_ALT: {
+            // The ADXL371: any revision of the SR31 board, else the alt-parts list
+            // (isShimmer3RwithHighGAccelSupport, DEV-1690).
+            boards: SHIMMER3R_ALT_PARTS_BOARD_IDS,
+            srCodesByGeneration: {
+                shimmer3r: [[SR_BOARD.IMU, null, null], ...SHIMMER3R_ALT_PARTS_BOARDS],
+            },
+            generations: ['shimmer3r'],
+            absentBecause: { shimmer3: SHIMMER3_NO_ALT_SENSORS },
+            gate: 'block',
+            needs: 'a Shimmer3R board with the ADXL371 high-g accelerometer',
+        },
+        SENSOR_MAG_ALT: {
+            // The LIS3MDL: SR31-11-0, else the alt-parts list
+            // (isShimmer3RwithAltMagSupport, DEV-1690).
+            boards: SHIMMER3R_ALT_PARTS_BOARD_IDS,
+            srCodesByGeneration: {
+                shimmer3r: [[SR_BOARD.IMU, 11, 0], ...SHIMMER3R_ALT_PARTS_BOARDS],
+            },
+            generations: ['shimmer3r'],
+            absentBecause: { shimmer3: SHIMMER3_NO_ALT_SENSORS },
+            gate: 'block',
+            needs: 'a Shimmer3R board with the LIS3MDL magnetometer',
         },
         EXG: {
             boards: [SR_BOARD.EXG, SR_BOARD.EXG_UNIFIED],
@@ -33737,12 +34284,15 @@
             return { available: true, gate: null, reason: null };
         const label = sensorRuleLabel(key, state.generation);
         if (state.generation && !rule.generations.includes(state.generation)) {
+            const because = rule.absentBecause?.[state.generation];
             return {
                 available: false,
                 gate: 'block',
-                reason: state.generation === 'shimmer3r'
-                    ? `${label} does not exist on a Shimmer3R: its firmware has no such channel.`
-                    : `${label} is not available on a Shimmer3.`,
+                reason: because
+                    ? `${label} is not available on a ${state.generation === 'shimmer3r' ? 'Shimmer3R' : 'Shimmer3'}: ${because}.`
+                    : state.generation === 'shimmer3r'
+                        ? `${label} does not exist on a Shimmer3R: its firmware has no such channel.`
+                        : `${label} is not available on a Shimmer3.`,
             };
         }
         /*
@@ -33772,14 +34322,28 @@
             };
         }
         const boardId = state.boardId;
-        if (boardsFor(rule, state.generation).includes(boardId)) {
-            return { available: true, gate: null, reason: null };
-        }
-        return {
+        const refused = (code) => ({
             available: rule.gate === 'warn',
             gate: rule.gate,
-            reason: `${label} needs ${rule.needs}; this board reports SR${boardId}.`,
-        };
+            reason: `${label} needs ${rule.needs}; this board reports ${code}.`,
+        });
+        if (!boardsFor(rule, state.generation).includes(boardId))
+            return refused(`SR${boardId}`);
+        // The board's revision, where the host knows it and the rule turns on it.
+        const rev = state.boardRev;
+        if (rev == null || !state.generation)
+            return { available: true, gate: null, reason: null };
+        const special = state.specialRev ?? 0;
+        const code = `SR${boardId}-${rev}-${special}`;
+        const minRev = rule.minRevisionByGeneration?.[state.generation]?.[boardId];
+        if (minRev !== undefined && rev < minRev)
+            return refused(code);
+        const codes = rule.srCodesByGeneration?.[state.generation];
+        if (codes &&
+            !codes.some(([b, r, s]) => b === boardId && (r === null || r === rev) && (s === null || s === special))) {
+            return refused(code);
+        }
+        return { available: true, gate: null, reason: null };
     }
     /** Everything known about one sensor's rules, for a tooltip. */
     function describeSensorRules(key, generation) {
@@ -34477,9 +35041,38 @@
             records,
             truncated: budget.truncated,
             droppedUnstampedRecords: budget.droppedUnstamped,
+            refusedFiles: [],
         };
     }
     const isDataFileName = (name) => !name.includes('.');
+    /**
+     * How a later file's header differs from the session's first, if it does: the
+     * four fields Consensys compares (ParserLoggedDataToDatabase#compareSDHeader),
+     * then the channels, so that every record of the session has the same columns.
+     * Null when it matches.
+     */
+    function sessionMismatch(first, later) {
+        const f = first.header;
+        const h = later.header;
+        if (h.macAddress !== f.macAddress) {
+            return `MAC address (${h.macAddress}) is not the first file's (${f.macAddress})`;
+        }
+        if (h.samplingRateHz !== f.samplingRateHz) {
+            return `sampling rate (${h.samplingRateHz} Hz) is not the first file's (${f.samplingRateHz} Hz)`;
+        }
+        if (h.enabledSensors !== f.enabledSensors) {
+            return "enabled sensors (header bytes 3-7) are not the first file's";
+        }
+        if (h.trial.id !== f.trial.id) {
+            return `trial ID (${h.trial.id}) is not the first file's (${f.trial.id})`;
+        }
+        const same = later.channels.length === first.channels.length &&
+            later.channels.every((c, i) => {
+                const o = first.channels[i];
+                return c.name === o.name && c.dataType === o.dataType && c.sizeBytes === o.sizeBytes;
+            });
+        return same ? null : "channels are not the first file's";
+    }
     /**
      * Decode a multi-file SD session (files `000`, `001`, … within one
      * `<ShimmerName>-<SessionNumber>` folder).
@@ -34487,9 +35080,16 @@
      * - Files whose names contain a `.` are ignored (UtilDock's "a log file is a
      *   name containing no dot" rule); remaining names must be numeric.
      * - Files are concatenated in ascending numeric order.
-     * - Headers must agree on MAC address, sampling rate, enabled sensors and
-     *   trial id (ParserLoggedDataToDatabase#compareSDHeader), otherwise
-     *   `INCONSISTENT_SESSION` is thrown.
+     * - The first file whose header can be read is the session's first. A later
+     *   file whose header does not agree with it on MAC address, sampling rate,
+     *   enabled sensors and trial id (ParserLoggedDataToDatabase#compareSDHeader),
+     *   or on the channels, is refused, and so is a file whose header cannot be
+     *   read: it is left out, listed in `refusedFiles` and named in the header's
+     *   `warnings`, and the rest of the session is decoded (DEV-1693). Until
+     *   0.5.45 one such file failed the whole session with `INCONSISTENT_SESSION`
+     *   or its own error. A file of no bytes, which the firmware leaves when power
+     *   fails just after it opens a new file, is left out without a word, as one
+     *   holding only its header is.
      * - Each file restarts its own timestamp-unwrap state and uses its own
      *   header's initial timestamp, so absolute times remain continuous across
      *   file boundaries on modern firmware.
@@ -34511,24 +35111,45 @@
                 throw new SdLogFormatError('INCONSISTENT_SESSION', `Duplicate log file number ${numbered[i].num} in session.`);
             }
         }
-        const parsedFiles = numbered.map(({ file }) => ({
-            name: file.name,
-            bytes: file.bytes,
-            parsed: parseSdLog(file.bytes),
-        }));
+        const parsedFiles = [];
+        const refusedFiles = [];
+        let firstError = null;
+        for (const { file } of numbered) {
+            if (file.bytes.length === 0)
+                continue;
+            let parsed;
+            try {
+                parsed = parseSdLog(file.bytes);
+            }
+            catch (e) {
+                if (!(e instanceof SdLogFormatError))
+                    throw e;
+                firstError ?? (firstError = e);
+                const message = e.message.replace(/\.$/, '');
+                refusedFiles.push({
+                    name: file.name,
+                    code: e.code,
+                    reason: `its header cannot be read: ${message}`,
+                });
+                continue;
+            }
+            const why = parsedFiles.length ? sessionMismatch(parsedFiles[0].parsed, parsed) : null;
+            if (why) {
+                refusedFiles.push({ name: file.name, code: 'INCONSISTENT_SESSION', reason: `its ${why}` });
+                continue;
+            }
+            parsedFiles.push({ name: file.name, bytes: file.bytes, parsed });
+        }
+        // No header could be read: the first file's own error, as a single file's decode gives it
+        if (parsedFiles.length === 0) {
+            throw firstError ?? new SdLogFormatError('NO_DATA', 'Every file in the session is empty.');
+        }
         const first = parsedFiles[0].parsed.header;
         // Populate the returned header's calibration metadata (and calibrated channel
         // flags) even if the first file turns out to be header-only.
         first.calibration = buildSdLogCalibPlan(first, parsedFiles[0].parsed.channels).info;
-        for (const { name, parsed } of parsedFiles) {
-            const h = parsed.header;
-            if (h.macAddress !== first.macAddress ||
-                h.samplingRateHz !== first.samplingRateHz ||
-                h.enabledSensors !== first.enabledSensors ||
-                h.trial.id !== first.trial.id) {
-                throw new SdLogFormatError('INCONSISTENT_SESSION', `Header of file "${name}" does not match the session's first file (MAC/rate/sensors/trial id).`);
-            }
-        }
+        for (const r of refusedFiles)
+            first.warnings.push(`File ${r.name} refused: ${r.reason}.`);
         const withData = parsedFiles.filter((f) => f.bytes.length > f.parsed.header.headerLengthBytes);
         if (withData.length === 0) {
             throw new SdLogFormatError('NO_DATA', 'No file in the session contains sample data.');
@@ -34561,6 +35182,7 @@
             records,
             truncated: budget.truncated,
             droppedUnstampedRecords: budget.droppedUnstamped,
+            refusedFiles,
         };
     }
 
