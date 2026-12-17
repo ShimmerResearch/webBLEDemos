@@ -1,0 +1,4 @@
+
+# Vendored host-core build: the hashes in core-source.json are of these exact bytes.
+vendor-core/** -text
+shimmer-extension/vendor-core/** -text

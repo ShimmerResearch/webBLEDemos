@@ -1,0 +1,514 @@
+{
+"shimmer3r_exg_24bit": [
+{
+"name": "Clock 3_LSB",
+"format": 0
+},
+{
+"name": "Clock 3_LSB",
+"format": 1
+},
+{
+"name": "Timestamp",
+"format": 0
+},
+{
+"name": "Timestamp",
+"format": 1
+},
+{
+"name": "RealTime",
+"format": 0
+},
+{
+"name": "RealTime",
+"format": 1
+},
+{
+"name": "Accel_WR_X",
+"format": 0
+},
+{
+"name": "Accel_WR_X",
+"format": 1
+},
+{
+"name": "Accel_WR_Y",
+"format": 0
+},
+{
+"name": "Accel_WR_Y",
+"format": 1
+},
+{
+"name": "Accel_WR_Z",
+"format": 0
+},
+{
+"name": "Accel_WR_Z",
+"format": 1
+},
+{
+"name": "ECG_EMG_Status1",
+"format": 0
+},
+{
+"name": "ECG_EMG_Status1",
+"format": 1
+},
+{
+"name": "Test_CHIP1_CH1_24BIT",
+"format": 0
+},
+{
+"name": "Test_CHIP1_CH1_24BIT",
+"format": 1
+},
+{
+"name": "Test_CHIP1_CH2_24BIT",
+"format": 0
+},
+{
+"name": "Test_CHIP1_CH2_24BIT",
+"format": 1
+},
+{
+"name": "ECG_EMG_Status2",
+"format": 0
+},
+{
+"name": "ECG_EMG_Status2",
+"format": 1
+},
+{
+"name": "Test_CHIP2_CH1_24BIT",
+"format": 0
+},
+{
+"name": "Test_CHIP2_CH1_24BIT",
+"format": 1
+},
+{
+"name": "Test_CHIP2_CH2_24BIT",
+"format": 0
+},
+{
+"name": "Test_CHIP2_CH2_24BIT",
+"format": 1
+}
+],
+"shimmer3r_high_g": [
+{
+"name": "Clock 3_LSB",
+"format": 0
+},
+{
+"name": "Clock 3_LSB",
+"format": 1
+},
+{
+"name": "Timestamp",
+"format": 0
+},
+{
+"name": "Timestamp",
+"format": 1
+},
+{
+"name": "Accel_HighG_X",
+"format": 0
+},
+{
+"name": "Accel_HighG_X",
+"format": 1
+},
+{
+"name": "Accel_HighG_Y",
+"format": 0
+},
+{
+"name": "Accel_HighG_Y",
+"format": 1
+},
+{
+"name": "Accel_HighG_Z",
+"format": 0
+},
+{
+"name": "Accel_HighG_Z",
+"format": 1
+},
+{
+"name": "Battery",
+"format": 0
+},
+{
+"name": "Battery",
+"format": 1
+},
+{
+"name": "GSR_Range",
+"format": 0
+},
+{
+"name": "GSR_Range",
+"format": 1
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 1
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 1
+}
+],
+"shimmer3r_gsr_ppg": [
+{
+"name": "Clock 3_LSB",
+"format": 0
+},
+{
+"name": "Clock 3_LSB",
+"format": 1
+},
+{
+"name": "Timestamp",
+"format": 0
+},
+{
+"name": "Timestamp",
+"format": 1
+},
+{
+"name": "RealTime",
+"format": 0
+},
+{
+"name": "RealTime",
+"format": 1
+},
+{
+"name": "Accel_LN_X",
+"format": 0
+},
+{
+"name": "Accel_LN_X",
+"format": 1
+},
+{
+"name": "Accel_LN_Y",
+"format": 0
+},
+{
+"name": "Accel_LN_Y",
+"format": 1
+},
+{
+"name": "Accel_LN_Z",
+"format": 0
+},
+{
+"name": "Accel_LN_Z",
+"format": 1
+},
+{
+"name": "Accel_WR_X",
+"format": 0
+},
+{
+"name": "Accel_WR_X",
+"format": 1
+},
+{
+"name": "Accel_WR_Y",
+"format": 0
+},
+{
+"name": "Accel_WR_Y",
+"format": 1
+},
+{
+"name": "Accel_WR_Z",
+"format": 0
+},
+{
+"name": "Accel_WR_Z",
+"format": 1
+},
+{
+"name": "Gyro_X",
+"format": 0
+},
+{
+"name": "Gyro_X",
+"format": 1
+},
+{
+"name": "Gyro_Y",
+"format": 0
+},
+{
+"name": "Gyro_Y",
+"format": 1
+},
+{
+"name": "Gyro_Z",
+"format": 0
+},
+{
+"name": "Gyro_Z",
+"format": 1
+},
+{
+"name": "Mag_X",
+"format": 0
+},
+{
+"name": "Mag_X",
+"format": 1
+},
+{
+"name": "Mag_Y",
+"format": 0
+},
+{
+"name": "Mag_Y",
+"format": 1
+},
+{
+"name": "Mag_Z",
+"format": 0
+},
+{
+"name": "Mag_Z",
+"format": 1
+},
+{
+"name": "PPG_A1",
+"format": 0
+},
+{
+"name": "PPG_A1",
+"format": 1
+},
+{
+"name": "Pressure_BMP390",
+"format": 0
+},
+{
+"name": "Pressure_BMP390",
+"format": 1
+},
+{
+"name": "Temperature_BMP390",
+"format": 0
+},
+{
+"name": "Temperature_BMP390",
+"format": 1
+},
+{
+"name": "GSR_Range",
+"format": 0
+},
+{
+"name": "GSR_Range",
+"format": 1
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 1
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 1
+}
+],
+"shimmer3_gsr_ppg": [
+{
+"name": "Clock 3_LSB",
+"format": 0
+},
+{
+"name": "Clock 3_LSB",
+"format": 1
+},
+{
+"name": "Timestamp",
+"format": 0
+},
+{
+"name": "Timestamp",
+"format": 1
+},
+{
+"name": "Accel_LN_X",
+"format": 0
+},
+{
+"name": "Accel_LN_X",
+"format": 1
+},
+{
+"name": "Accel_LN_Y",
+"format": 0
+},
+{
+"name": "Accel_LN_Y",
+"format": 1
+},
+{
+"name": "Accel_LN_Z",
+"format": 0
+},
+{
+"name": "Accel_LN_Z",
+"format": 1
+},
+{
+"name": "Accel_WR_X",
+"format": 0
+},
+{
+"name": "Accel_WR_X",
+"format": 1
+},
+{
+"name": "Accel_WR_Y",
+"format": 0
+},
+{
+"name": "Accel_WR_Y",
+"format": 1
+},
+{
+"name": "Accel_WR_Z",
+"format": 0
+},
+{
+"name": "Accel_WR_Z",
+"format": 1
+},
+{
+"name": "Gyro_X",
+"format": 0
+},
+{
+"name": "Gyro_X",
+"format": 1
+},
+{
+"name": "Gyro_Y",
+"format": 0
+},
+{
+"name": "Gyro_Y",
+"format": 1
+},
+{
+"name": "Gyro_Z",
+"format": 0
+},
+{
+"name": "Gyro_Z",
+"format": 1
+},
+{
+"name": "Mag_X",
+"format": 0
+},
+{
+"name": "Mag_X",
+"format": 1
+},
+{
+"name": "Mag_Y",
+"format": 0
+},
+{
+"name": "Mag_Y",
+"format": 1
+},
+{
+"name": "Mag_Z",
+"format": 0
+},
+{
+"name": "Mag_Z",
+"format": 1
+},
+{
+"name": "Battery",
+"format": 0
+},
+{
+"name": "Battery",
+"format": 1
+},
+{
+"name": "PPG_A13",
+"format": 0
+},
+{
+"name": "PPG_A13",
+"format": 1
+},
+{
+"name": "Pressure_BMP280",
+"format": 0
+},
+{
+"name": "Pressure_BMP280",
+"format": 1
+},
+{
+"name": "Temperature_BMP280",
+"format": 0
+},
+{
+"name": "Temperature_BMP280",
+"format": 1
+},
+{
+"name": "GSR_Range",
+"format": 0
+},
+{
+"name": "GSR_Range",
+"format": 1
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Resistance",
+"format": 1
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 0
+},
+{
+"name": "GSR_Skin_Conductance",
+"format": 1
+}
+]
+}

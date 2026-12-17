@@ -6,7 +6,7 @@
 // The default output is dist/shimmer-companion-<version>.zip. The folder itself
 // is never zipped whole: it also holds tests, source maps, unused SDK and
 // MediaPipe builds, and any local editor or Claude Code settings.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,7 +27,8 @@ export const PACKAGE_FILES = [
   "report_template.html",
   "chart.min.js",
   "jszip.min.js",
-  "vendor/shimmer-web-sdk.esm.js",
+  "core-link.js",
+  ...readdirSync(join(extensionRoot, "vendor-core/logandstream")).map((name) => `vendor-core/logandstream/${name}`),
   "vendor/mediapipe/vision_bundle.js",
   "vendor/mediapipe/models/face_landmarker.task",
   // FilesetResolver.forVisionTasks() without useModule loads these two pairs
@@ -44,7 +45,7 @@ export function findUnlistedReferences(root = extensionRoot) {
   const listed = new Set(PACKAGE_FILES);
   const unlisted = new Set();
   const reference = /["'`](?:\.\/)?([\w-]+(?:\/[\w.-]+)*\.(?:js|mjs|html|css|json|wasm|task|png|svg))["'`?]/g;
-  for (const file of PACKAGE_FILES.filter((f) => /\.(js|html)$/.test(f) && !f.startsWith("vendor/") && !f.endsWith(".min.js"))) {
+  for (const file of PACKAGE_FILES.filter((f) => /\.(js|html)$/.test(f) && !f.startsWith("vendor/") && !f.startsWith("vendor-core/") && !f.endsWith(".min.js"))) {
     for (const [, path] of readFileSync(join(root, file), "utf8").matchAll(reference)) {
       if (!listed.has(path) && existsSync(join(root, path)) && path !== "manifest.json") unlisted.add(`${path} (named in ${file})`);
     }
@@ -87,8 +88,8 @@ export async function buildPackage({ root = extensionRoot, outDir = join(root, "
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
   const outDir = process.argv[2] ? resolve(process.argv[2]) : undefined;
   const result = await buildPackage({ outDir });
-  const sdk = readFileSync(join(extensionRoot, "vendor/shimmer-web-sdk.esm.js"), "utf8").match(/SDK_VERSION\s*=\s*["']([^"']+)["']/)?.[1];
+  const core = JSON.parse(readFileSync(join(extensionRoot, "../core-source.json"), "utf8")).commit?.slice(0, 7);
   console.log(`Wrote ${result.zipPath}`);
-  console.log(`  ${result.files.length} files, ${(result.bytes / 1e6).toFixed(1)} MB, version ${result.manifest.version}${sdk ? `, shimmer-web-sdk ${sdk}` : ""}`);
+  console.log(`  ${result.files.length} files, ${(result.bytes / 1e6).toFixed(1)} MB, version ${result.manifest.version}${core ? `, shimmer-host-core ${core}` : ""}`);
   for (const warning of result.warnings) console.warn(`  Warning: ${warning}`);
 }

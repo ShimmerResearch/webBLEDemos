@@ -2,7 +2,7 @@
 
 Shimmer Companion streams Shimmer3R PPG and GSR data alongside browser media context. A session can include physiological CSV files, timestamped screenshots and events, an HTML report, and optional webcam-derived face-presence data.
 
-All Shimmer3R BLE communication uses the [`shimmer-web-sdk`](https://github.com/ShimmerResearch/shimmer-web-sdk) package. For MV3, the SDK module is vendored inside this extension folder at `vendor/shimmer-web-sdk.esm.js`; rebuild the SDK (`npm install && npm run build`) and copy `dist/shimmer-web-sdk.esm.js` over it when a newer SDK build is required.
+All Shimmer BLE communication runs on shimmer-host-core's TypeScript binding (DEV-1541). `core-link.js` is the panel's link to the sensor; the binding and its WebAssembly core are vendored inside this extension folder at `vendor-core/logandstream/`, a verbatim copy of the repository's `vendor-core/logandstream/` that `../sync-core.ps1` makes. `core-source.json` at the repository root records the host-core commit. The panel's set-up (128 Hz, GSR and the internal-ADC PPG, GSR auto-range) goes to the running sensor by its setting commands, as the web SDK's calls did, with no configuration write; the older `vendor/shimmer-web-sdk.*` files stay for the other demos' sync and are no longer loaded here.
 
 ## Install for development
 
@@ -125,8 +125,9 @@ based on the code; confirm them against the final policy.
    Unpacked installs keep the pinned ID, so both origins stay allowed.
 5. **Fill in the privacy fields:** the hosted policy's URL and the answers above.
 
-The extension ships the shimmer-web-sdk build in `vendor/` (0.5.1, built from commit `15a216d`,
-which is on the SDK's `main`). The build prints the version it packaged.
+The extension ships the host-core binding and wasm in `vendor-core/` (a build of the commit in
+`../core-source.json`). The build prints that commit. The ZIP therefore contains the library: do not
+upload it until host-core's public-release decision is made.
 
 ## Checks
 
@@ -138,6 +139,7 @@ node tests/export-check.mjs
 node tests/webcam-camera-check.mjs
 node tests/background-check.mjs
 node tests/package-check.mjs
+node --test tests/core-link-check.mjs
 ```
 
 Third-party versions and license information are listed in `THIRD_PARTY_NOTICES.md`.
