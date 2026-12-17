@@ -207,6 +207,27 @@ Use the localhost URL opened by Live Server (commonly `http://localhost:5500/...
 
 ---
 
+## Demos on shimmer-host-core (local branch only)
+
+DEV-1541 moves the demos onto shimmer-host-core's TypeScript binding, the one implementation of the
+LogAndStream protocol that every other platform uses. Each ported demo is an `index-core.html` beside
+its original; the originals still run on the vendored web SDK.
+
+| Piece | What it is |
+|---|---|
+| `vendor-core/` | host-core's built binding and its WebAssembly core, recorded sensor included |
+| `core-source.json`, `sync-core.ps1` | the host-core commit and file hashes; `sync-core.ps1 -HostCoreRepoPath <checkout> -Build` re-vendors (also into `shimmer-extension/vendor-core/`) |
+| `core/shimmer-core.js` | the small shim the pages use: the SDK's channel names, and a sensor list as the running unit's setting commands |
+| `core/test/` | `node --test core/test/demos.test.mjs` runs the ported demos' data layers against the recorded sensor |
+| `core/TESTING.md` | the hardware checklist and the results so far |
+
+Ported: break-gyro, spell-gyro, punch-highG, break-emg, brick, video-ppg, rythmgame-emggyro,
+consensys-export (the clock set) and the Shimmer Companion extension. Not moved: Verisense (host-core
+has no browser link for it yet). Open `<demo>/index-core.html?mock=1` to run a page on the recorded
+Shimmer3R with no hardware.
+
+The demos run on the vendored host-core build in `vendor-core/`; re-vendor it with `sync-core.ps1` after host-core changes.
+
 ## `@shimmerresearch/shimmer-web-sdk` SDK
 
 The demos import the SDK from vendored files in this repository, using relative paths that work both on localhost and on GitHub Pages:
