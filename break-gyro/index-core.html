@@ -542,7 +542,10 @@
       configureBtn.addEventListener("click", async () => {
         try {
           // One configuration write (it persists on the device): 51.2 Hz, gyro only.
-          const r = await shimmer.configure({ samplingRate: 51.2, sensors: ["gyro"] });
+          const r = await shimmer.configure({
+            samplingRate: 51.2,
+            sensors: ["gyro"],
+          });
           log(
             `Inquiry → ${shimmer.channelNames.length} ch @ ${r.samplingRate.toFixed(2)} Hz`,
           );

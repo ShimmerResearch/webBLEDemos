@@ -297,7 +297,10 @@
          with its own Web Bluetooth and hand-built opcodes, is index.html beside this file. -->
     <script type="module">
       import { loadCore, connect } from "../core/shimmer-core.js";
-      import { createEmgProcessor, readEmg } from "../break-emg/emg-processor.js";
+      import {
+        createEmgProcessor,
+        readEmg,
+      } from "../break-emg/emg-processor.js";
 
       const emg1Buffer = new Array(256 * 5).fill(0);
       const emg2Buffer = new Array(256 * 5).fill(0);
@@ -441,7 +444,8 @@
           paddleTimerId = null;
         }
         shimmer = null;
-        document.getElementById("deviceName").textContent = "No device selected";
+        document.getElementById("deviceName").textContent =
+          "No device selected";
         document.getElementById("connectBtn").disabled = true;
         document.getElementById("streamBtn").disabled = true;
         document.getElementById("disconnectBtn").disabled = true;
@@ -543,14 +547,23 @@
           try {
             // The old five commands (rate 256 Hz, gyro + ExG chip 1 16-bit, gyro range 1, the
             // two ExG register writes) as one configuration write, kept on the device.
-            const setup = { sensors: ["gyro", "emg"], settings: { gyro_range: 1, exg_resolution: 0 }, samplingRate: 256 }; // 0 = 16-bit
+            const setup = {
+              sensors: ["gyro", "emg"],
+              settings: { gyro_range: 1, exg_resolution: 0 },
+              samplingRate: 256,
+            }; // 0 = 16-bit
             try {
               await shimmer.configure(setup);
             } catch (e) {
               // A gyro range other than the unit's has no live command: keep the unit's own range.
               if (!/no live command/.test(String(e?.message))) throw e;
-              appendToConsole("Gyro range left as the unit has it (no live command to change it)");
-              await shimmer.configure({ ...setup, settings: { exg_resolution: 0 } });
+              appendToConsole(
+                "Gyro range left as the unit has it (no live command to change it)",
+              );
+              await shimmer.configure({
+                ...setup,
+                settings: { exg_resolution: 0 },
+              });
             }
             await shimmer.startStreaming();
             appendToConsole("Streaming started");
@@ -562,7 +575,10 @@
             }
           } catch (err) {
             console.error("Start failed:", err);
-            appendToConsole("Failed to configure or start streaming: " + (err && err.message ? err.message : err));
+            appendToConsole(
+              "Failed to configure or start streaming: " +
+                (err && err.message ? err.message : err),
+            );
           }
         });
 

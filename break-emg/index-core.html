@@ -421,7 +421,9 @@
           }, 50);
         } catch (e) {
           console.error(e);
-          appendToConsole("❌ Connect failed: " + (e && e.message ? e.message : e));
+          appendToConsole(
+            "❌ Connect failed: " + (e && e.message ? e.message : e),
+          );
           await shimmer?.close().catch(() => {});
           shimmer = null;
           resetUi();

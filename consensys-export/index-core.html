@@ -547,7 +547,10 @@
             const now = new Date();
             await shimmer.session.setRealTimeClock();
             rtcStatus(
-              label + " RTC set to " + now.toLocaleString() + " ✓ (device acknowledged). Disconnected.",
+              label +
+                " RTC set to " +
+                now.toLocaleString() +
+                " ✓ (device acknowledged). Disconnected.",
               "ok",
             );
           } catch (err) {

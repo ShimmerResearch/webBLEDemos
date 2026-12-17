@@ -651,7 +651,12 @@
               onEnded: (reason) => {
                 setStatus(`🔌 Link ended: ${reason}`);
                 shim = null;
-                setButtons({ scan: true, connect: false, stream: false, disconnect: false });
+                setButtons({
+                  scan: true,
+                  connect: false,
+                  stream: false,
+                  disconnect: false,
+                });
               },
             });
             el.deviceName.textContent = `Selected: ${shim.name || "(name not reported)"}`;
@@ -680,7 +685,12 @@
               settings: { internal_exp_power: 1, gsr_range: 4 },
             });
             console.log("Configured:", r);
-            setButtons({ scan: true, connect: false, stream: true, disconnect: true });
+            setButtons({
+              scan: true,
+              connect: false,
+              stream: true,
+              disconnect: true,
+            });
             setStatus("✅ Configured. Schema ready.");
           } catch (e) {
             setStatus(`Inquiry failed: ${e.message}`);
