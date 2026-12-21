@@ -9,7 +9,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-const SDK_VERSION = '0.5.46';
+const SDK_VERSION = '0.5.47';
 
 /**
  * Container for a single decoded sensor frame.
@@ -4649,20 +4649,31 @@ class StreamStatsTracker {
     /**
      * Windowed throughput (bytes/sec) and packet rate over the *actual* receive
      * span of the retained events, robust to packets that arrive less often than
-     * the window. Bytes/packets are counted after the oldest event (the span's
-     * start point). Returns 0 if the stream is stalled (see {@link isStalled}).
+     * the window. The span runs from the oldest event's arrival to the newest's,
+     * and only the events that arrived after the oldest one's time count. A link
+     * that delivers packets in bursts opens the window with a whole burst at its
+     * first arrival time, and none of that burst counts: it arrived before the
+     * span began. With one packet per arrival that is every event after the
+     * first. Returns 0 if the stream is stalled (see {@link isStalled}).
      */
     windowThroughput(ring, nowMillis) {
         if (ring.length < 2 || this.isStalled(ring, nowMillis))
             return { bps: 0, packetRateHz: 0 };
-        const spanMillis = ring[ring.length - 1].t - ring[0].t;
+        const first = ring[0].t;
+        const spanMillis = ring[ring.length - 1].t - first;
         if (spanMillis <= 0)
             return { bps: 0, packetRateHz: 0 };
-        let bytesAfterOldest = 0;
-        for (let i = 1; i < ring.length; i++)
-            bytesAfterOldest += ring[i].bytes;
+        let atFirst = 1;
+        while (atFirst < ring.length && ring[atFirst].t === first)
+            atFirst++;
+        let bytesAfterFirst = 0;
+        for (let i = atFirst; i < ring.length; i++)
+            bytesAfterFirst += ring[i].bytes;
         const spanSec = spanMillis / 1000;
-        return { bps: bytesAfterOldest / spanSec, packetRateHz: (ring.length - 1) / spanSec };
+        return {
+            bps: bytesAfterFirst / spanSec,
+            packetRateHz: (ring.length - atFirst) / spanSec,
+        };
     }
     /** Produce a snapshot of all statistics as of `nowMillis`. */
     snapshot(nowMillis) {
@@ -5192,6 +5203,14 @@ const BT_FEATURE = Object.freeze({
      * on connect and disconnect. Firmware without the event channel NACKs it.
      */
     EVENT_STREAM: 3,
+    /**
+     * NACK a START_LOGGING (0x92) or START_SDBT (0x70) that cannot start a log,
+     * instead of ACKing it and doing nothing (DEV-1431, DEV-1701;
+     * log-and-stream-common `docs/SHIMMER3_BT_COMMUNICATION_PROTOCOL.md` §6.1,
+     * §7.12). Per connection: cleared on connect and disconnect, and by
+     * {@link BT_FEATURE.NONE}. Firmware without it NACKs it.
+     */
+    LOG_START_NACK: 4,
 });
 const OPCODES = Object.freeze({
     DATA_PACKET: 0x00,
@@ -5664,6 +5683,39 @@ function isSdLoggingFirmware(ctx) {
         ctx.firmwareId === FW_ID$1.LOGANDSTREAM ||
         ctx.firmwareId === FW_ID$1.STROKARE);
 }
+/**
+ * Whether the firmware has ExperimentConfig0 bit 4, the RTC error LEDs
+ * (`ConfigByteLayoutShimmer3`'s `maskShowErrorLedsRwc`): a Shimmer3R, SDLog
+ * v0.11.3, LogAndStream v0.5.12, Shimmer4 or StroKare, and only on the firmware
+ * that stores the experiment-config bytes (`ShimmerObject.configBytesGenerate`).
+ */
+function supportsShowErrorLedsRtc(ctx) {
+    return (isSdLoggingFirmware(ctx) &&
+        (isShimmer3R(ctx) ||
+            fwCompare(ctx, FW_ID$1.SDLOG, 0, 11, 3) ||
+            fwCompare(ctx, FW_ID$1.LOGANDSTREAM, 0, 5, 12) ||
+            ctx.firmwareId === FW_ID$1.STROKARE));
+}
+/**
+ * Whether the firmware has ExperimentConfig0 bit 0, the SD error LEDs
+ * (`maskShowErrorLedsSd`): a Shimmer3R, LogAndStream v0.7.12 or StroKare.
+ */
+function supportsShowErrorLedsSd(ctx) {
+    return (isSdLoggingFirmware(ctx) &&
+        (isShimmer3R(ctx) ||
+            fwCompare(ctx, FW_ID$1.LOGANDSTREAM, 0, 7, 12) ||
+            ctx.firmwareId === FW_ID$1.STROKARE));
+}
+/**
+ * Whether the firmware has ExperimentConfig1 bit 0, the low-battery auto-stop
+ * (`Configuration.Shimmer3.configOptionLowPowerAutoStop`): LogAndStream v0.9.6,
+ * so every Shimmer3R, or SDLog v0.17.3.
+ */
+function supportsLowBatteryAutoStop(ctx) {
+    return (isShimmer3R(ctx) ||
+        fwCompare(ctx, FW_ID$1.LOGANDSTREAM, 0, 9, 6) ||
+        fwCompare(ctx, FW_ID$1.SDLOG, 0, 17, 3));
+}
 /*
  * MPL (MPU9150 DMP / sensor-fusion) InfoMem regions and bit fields are
  * DELIBERATELY NOT MODELLED and must never appear in host UI:
@@ -5788,6 +5840,12 @@ const BIT_SHIFT = Object.freeze({
     MASTER_SHIMMER: 1,
     SINGLE_TOUCH: 7,
     TCXO: 4,
+    /** ExperimentConfig0 bit 4, `bitShiftShowErrorLedsRwc`: RTC error LEDs (DEV-1799). */
+    SHOW_ERROR_LEDS_RTC: 4,
+    /** ExperimentConfig0 bit 0, `bitShiftShowErrorLedsSd`: SD error LEDs (DEV-1799). */
+    SHOW_ERROR_LEDS_SD: 0,
+    /** ExperimentConfig1 bit 0, `bitShiftLowBattStop`: low-battery auto-stop (DEV-1799). */
+    LOW_BATTERY_AUTO_STOP: 0,
     SD_CFG_FILE_WRITE_FLAG: 0,
 });
 const MASK = Object.freeze({
@@ -5898,6 +5956,9 @@ function resolveInfoMemLayout(ctx) {
         idxSDConfigDelayFlag: 128 + 102, // 230
         idxButtonLogMode: ctx.eventChannel === true && isSdLoggingFirmware(ctx) ? 128 + 104 : undefined, // 232
         idxAudioMode: ctx.audio === true && isSdLoggingFirmware(ctx) ? 128 + 105 : undefined, // 233
+        idxShowErrorLedsRtc: supportsShowErrorLedsRtc(ctx) ? 128 + 89 : undefined, // 217 bit 4
+        idxShowErrorLedsSd: supportsShowErrorLedsSd(ctx) ? 128 + 89 : undefined, // 217 bit 0
+        idxLowBatteryAutoStop: supportsLowBatteryAutoStop(ctx) ? 128 + 90 : undefined, // 218 bit 0
         idxBtFactoryReset: 0,
         // B page. Java `idxNode0` = 128+128 = 256 with `maxNumOfExperimentNodes`
         // = 21 (→ 256..381). The firmware header's NV_* defines look different
@@ -18047,6 +18108,9 @@ function emptyConfig(raw) {
             singleTouch: false,
             tcxo: false,
             disableBluetooth: false,
+            showErrorLedsRtc: false,
+            showErrorLedsSd: false,
+            lowBatteryAutoStop: false,
         },
         buttonLogMode: 0,
         audioMode: 0,
@@ -18124,6 +18188,12 @@ function parseInfoMem(bytes, ctx) {
     const syncWhenLogging = layout.supportsSdLogSync && bit(cfg0, BIT_SHIFT.SYNC_WHEN_LOGGING, MASK.ONE_BIT) === 1;
     const masterShimmer = layout.supportsSdLogSync && bit(cfg0, BIT_SHIFT.MASTER_SHIMMER, MASK.ONE_BIT) === 1;
     const singleTouch = layout.supportsSdLogSync && bit(cfg1, BIT_SHIFT.SINGLE_TOUCH, MASK.ONE_BIT) === 1;
+    // DEV-1799: on the firmware that has each, as ConfigByteLayoutShimmer3's
+    // masks and configOptionLowPowerAutoStop gate them.
+    const flag = (at, shift) => at !== undefined && bit(raw[at] & 0xff, shift, MASK.ONE_BIT) === 1;
+    const showErrorLedsRtc = flag(layout.idxShowErrorLedsRtc, BIT_SHIFT.SHOW_ERROR_LEDS_RTC);
+    const showErrorLedsSd = flag(layout.idxShowErrorLedsSd, BIT_SHIFT.SHOW_ERROR_LEDS_SD);
+    const lowBatteryAutoStop = flag(layout.idxLowBatteryAutoStop, BIT_SHIFT.LOW_BATTERY_AUTO_STOP);
     const id = layout.supportsSdLogSync ? raw[layout.idxSDMyTrialID] & 0xff : 0;
     const numShimmers = layout.supportsSdLogSync ? raw[layout.idxSDNumOfShimmers] & 0xff : 0;
     const macAddress = macToHex(raw, layout.idxMacAddress);
@@ -18147,6 +18217,9 @@ function parseInfoMem(bytes, ctx) {
             singleTouch,
             tcxo,
             disableBluetooth,
+            showErrorLedsRtc,
+            showErrorLedsSd,
+            lowBatteryAutoStop,
         },
         buttonLogMode,
         audioMode,
@@ -18278,6 +18351,19 @@ function writeModelledFields(out, config, layout) {
         setBitField(out, layout.idxSDExperimentConfig1, BIT_SHIFT.SINGLE_TOUCH, MASK.ONE_BIT, t.singleTouch ? 1 : 0);
         out[layout.idxSDMyTrialID] = t.id & 0xff;
         out[layout.idxSDNumOfShimmers] = t.numShimmers & 0xff;
+    }
+    // DEV-1799: the error LEDs and the low-battery auto-stop, on the firmware that
+    // has each, and only when the config says: a hand-built config that predates
+    // them leaves the base image's bits alone.
+    const flags = [
+        [layout.idxShowErrorLedsRtc, BIT_SHIFT.SHOW_ERROR_LEDS_RTC, t.showErrorLedsRtc],
+        [layout.idxShowErrorLedsSd, BIT_SHIFT.SHOW_ERROR_LEDS_SD, t.showErrorLedsSd],
+        [layout.idxLowBatteryAutoStop, BIT_SHIFT.LOW_BATTERY_AUTO_STOP, t.lowBatteryAutoStop],
+    ];
+    for (const [at, shift, value] of flags) {
+        if (at !== undefined && typeof value === 'boolean') {
+            setBitField(out, at, shift, MASK.ONE_BIT, value ? 1 : 0);
+        }
     }
     // Byte 232, as given: a config parsed from a device carries the byte it had,
     // so an unedited write leaves it alone. Skipped for a hand-built config that
@@ -18820,6 +18906,43 @@ function withPressRecording(raw, userButtonEnable) {
             logTriggers = userButtonEnable ? LOG_TRIGGERS.HOST : LOG_TRIGGERS.HOST_UNDOCK;
     }
     return encodeButtonLogMode({ buttonMode, logTriggers, ttlInput });
+}
+/**
+ * The byte with its button mode (bits 0-2) set, as a button-mode control sets
+ * it (DEV-1799; shimmer-host-core's `button_mode` since DEV-1798).
+ *
+ * Out of "As before", undock starts logging only through the log triggers,
+ * which the firmware clears while the mode is "As before"
+ * (`ShimBtnLogMode_correct`). In it, undock started logging when Start Logging
+ * On Button Press (byte 217 bit 5, `userButtonEnable`) was off
+ * (`ShimBtnLogMode_doesUndockStartLogging`). So a byte leaving "As before" has
+ * its log triggers carry that on: "Host command or undock" where undock started
+ * logging, "Host command only" where it did not. Not where the host has set the
+ * triggers itself (`logTriggersSet`), and not for a byte that was not
+ * "As before", whose triggers stand. The Java driver leaves them at 0, so a
+ * unit it sets out of "As before" no longer starts logging at undock.
+ *
+ * A byte with bit 7 set, which the firmware reads as 0, starts from 0. The byte
+ * is not corrected otherwise: `applyButtonLogModeRules` makes the firmware's
+ * checks before a write.
+ *
+ * @param raw byte 232 as it stands
+ * @param buttonMode the mode chosen, {@link BUTTON_MODE}
+ * @param userButtonEnable byte 217 bit 5 as it stands
+ * @param logTriggersSet whether the host has set the log triggers since it read
+ *   the configuration
+ */
+function withButtonMode(raw, buttonMode, userButtonEnable, logTriggersSet = false) {
+    const byte = raw & 0xff;
+    const wasLegacy = buttonModeOf(byte) === BUTTON_MODE.LEGACY;
+    const mode = Math.trunc(buttonMode) & BUTTON_LOG_MODE.BUTTON_MASK;
+    let out = byte & BUTTON_LOG_MODE.INVALID ? 0 : byte;
+    out = (out & ~BUTTON_LOG_MODE.BUTTON_MASK) | mode;
+    if (mode !== BUTTON_MODE.LEGACY && wasLegacy && !logTriggersSet) {
+        const triggers = userButtonEnable ? LOG_TRIGGERS.HOST : LOG_TRIGGERS.HOST_UNDOCK;
+        out = (out & ~BUTTON_LOG_MODE.TRIGGER_MASK) | (triggers << BUTTON_LOG_MODE.TRIGGER_SHIFT);
+    }
+    return out & 0xff;
 }
 /** The settings a byte holds, as the firmware reads them (corrected first). */
 function decodeButtonLogMode(raw) {
@@ -19703,10 +19826,13 @@ function shimmer3SensorLabel(mask) {
  *  - No MPL / MPU9150-DMP fields (ConfigSetupByte4/5/6 MPL bits, the three MPL
  *    calibration blocks). They are SDLog-0.7.x-only, are never surfaced in host
  *    UI by product decision, and only need to survive round-trip.
- *  - No SDLog-only or BtStream-only settings (e.g. the showErrorLedsRwc /
- *    showErrorLedsSd bits, whose masks `ConfigByteLayoutShimmer3` zeroes unless
- *    a specific firmware generation is detected, and the `bufferSize` byte that
- *    "FW [is] not using" — ShimmerObject.java:5191).
+ *  - No SDLog-only or BtStream-only settings (e.g. the `bufferSize` byte that
+ *    "FW [is] not using" — ShimmerObject.java:5191). The RTC and SD error-LED
+ *    bits and the low-battery auto-stop are LogAndStream settings too, from
+ *    v0.5.12, v0.7.12 and v0.9.6 on a Shimmer3 and on every Shimmer3R, so they
+ *    are fields here, present where the layout defines their bytes
+ *    (`idxShowErrorLedsRtc`, `idxShowErrorLedsSd`, `idxLowBatteryAutoStop`;
+ *    DEV-1799).
  *  - Sensors0-4 and the derived-channel bitmaps are not fields here: they are
  *    per-channel enable bitmaps driven by the sensor/channel map, not scalar
  *    settings, and belong to a different UI surface.
@@ -19763,6 +19889,7 @@ const SHIMMER3_INFOMEM_FIELD_GROUPS = Object.freeze([
         subgroups: [
             { id: 'sdLogging.startup', title: 'Start-up' },
             { id: 'sdLogging.duration', title: 'Duration' },
+            { id: 'sdLogging.errorLeds', title: 'Error LEDs' },
         ],
     },
     { id: 'trial', title: 'Trial / Experiment' },
@@ -19840,7 +19967,7 @@ const SHIMMER3_INFOMEM_FIELD_SCHEMA = Object.freeze([
     {
         key: 'wrAccelRate.lsm303dlhc',
         label: 'WR Accel Rate',
-        desc: 'LSM303DLHC rate — ConfigSetupByte0 bits 4-7 (bitShiftLSM303DLHCAccelSamplingRate=4, mask 0x0F). High-resolution list: it skips code 8 (low-power-only 1620Hz), so 1344Hz is code 9. Low-power rates are a separate Java list reached through wrAccelLpm.',
+        desc: 'LSM303DLHC rate — ConfigSetupByte0 bits 4-7 (bitShiftLSM303DLHCAccelSamplingRate=4, mask 0x0F). High-resolution list: it skips code 8 (low-power-only 1620Hz), so 1344Hz is code 9. In low-power mode infoMemFieldsFor offers the low-power list instead (wrAccelLowPower), as the Java driver switches them (SensorLSM303.checkConfigOptionValues).',
         kind: 'bit',
         layoutKey: 'idxConfigSetupByte0',
         shift: 4,
@@ -19853,7 +19980,7 @@ const SHIMMER3_INFOMEM_FIELD_SCHEMA = Object.freeze([
     {
         key: 'wrAccelRate.lsm303ah',
         label: 'WR Accel Rate',
-        desc: 'LSM303AH (new-IMU Shimmer3) rate — ConfigSetupByte0 bits 4-7.',
+        desc: 'LSM303AH (new-IMU Shimmer3) rate — ConfigSetupByte0 bits 4-7. High-resolution codes are 0-10 and low-power codes 0 and 8-15: infoMemFieldsFor offers the list for the mode (wrAccelLowPower), as the Java driver switches them (SensorLSM303.checkConfigOptionValues).',
         kind: 'bit',
         layoutKey: 'idxConfigSetupByte0',
         shift: 4,
@@ -19866,7 +19993,7 @@ const SHIMMER3_INFOMEM_FIELD_SCHEMA = Object.freeze([
     {
         key: 'wrAccelRate.lis2dw12',
         label: 'WR Accel Rate',
-        desc: 'LIS2DW12 (Shimmer3R) rate — ConfigSetupByte0 bits 4-7 (SensorLIS2DW12.java:428). The labels are the high-performance rates; in a low-power mode code 1 is 1.6 Hz and codes 7-9 deliver only 200 Hz.',
+        desc: 'LIS2DW12 (Shimmer3R) rate — ConfigSetupByte0 bits 4-7 (SensorLIS2DW12.java:428). The labels are the high-performance rates unless infoMemFieldsFor is told the part is in a low-power mode (wrAccelLowPower), where code 1 is 1.6 Hz and codes 7-9 deliver only 200 Hz, as the Java driver switches them (SensorLIS2DW12.checkConfigOptionValues).',
         kind: 'bit',
         layoutKey: 'idxConfigSetupByte0',
         shift: 4,
@@ -20224,6 +20351,48 @@ const SHIMMER3_INFOMEM_FIELD_SCHEMA = Object.freeze([
         group: 'sdLogging.duration',
         appliesTo: ALL,
         configKey: 'sd.maxExpLengthMin',
+    },
+    // DEV-1799: three settings the Java driver offers where the firmware has
+    // them, as ConfigByteLayoutShimmer3's masks and configOptionLowPowerAutoStop
+    // gate them. Present only where the layout defines the byte.
+    {
+        key: 'lowBatteryAutoStop',
+        label: 'Stop Logging On Low Battery',
+        desc: 'ExperimentConfig1 bit 0 (bitShiftLowBattStop=0, maskLowBattStop 0x01): stop logging when the battery is low. LogAndStream v0.9.6 or SDLog v0.17.3, so every Shimmer3R (Configuration.Shimmer3.configOptionLowPowerAutoStop).',
+        kind: 'bit',
+        layoutKey: 'idxLowBatteryAutoStop',
+        shift: 0,
+        width: 1,
+        options: ON_OFF,
+        group: 'sdLogging.duration',
+        appliesTo: ALL,
+        configKey: 'trial.lowBatteryAutoStop',
+    },
+    {
+        key: 'showErrorLedsRtc',
+        label: 'RTC Error LEDs',
+        desc: 'ExperimentConfig0 bit 4 (bitShiftShowErrorLedsRwc=4): flash the LEDs when the real-world clock was never set. A Shimmer3R, or a Shimmer3 from LogAndStream v0.5.12 or SDLog v0.11.3 (ConfigByteLayoutShimmer3 maskShowErrorLedsRwc).',
+        kind: 'bit',
+        layoutKey: 'idxShowErrorLedsRtc',
+        shift: 4,
+        width: 1,
+        options: ON_OFF,
+        group: 'sdLogging.errorLeds',
+        appliesTo: ALL,
+        configKey: 'trial.showErrorLedsRtc',
+    },
+    {
+        key: 'showErrorLedsSd',
+        label: 'SD Card Error LEDs',
+        desc: 'ExperimentConfig0 bit 0 (bitShiftShowErrorLedsSd=0): flash the LEDs on an SD card error. A Shimmer3R, or a Shimmer3 from LogAndStream v0.7.12 (ConfigByteLayoutShimmer3 maskShowErrorLedsSd).',
+        kind: 'bit',
+        layoutKey: 'idxShowErrorLedsSd',
+        shift: 0,
+        width: 1,
+        options: ON_OFF,
+        group: 'sdLogging.errorLeds',
+        appliesTo: ALL,
+        configKey: 'trial.showErrorLedsSd',
     },
     // ---- Button, logging and TTL input: configuration byte 232 (DEV-971).
     // Present only where the firmware has the byte, which the layout decides
@@ -20700,12 +20869,34 @@ function writeInfoMemFieldValue(bytes, field, layout, value) {
  * Layout keys a layout may leave undefined, because the byte exists only on
  * firmware the device has said it runs: configuration byte 232, which
  * `InfoMemContext.eventChannel` brings in, and byte 233, which
- * `InfoMemContext.audio` does.
+ * `InfoMemContext.audio` does; and the error-LED and low-battery auto-stop
+ * bits of bytes 217 and 218, which the firmware version does (DEV-1799).
  */
 const CONDITIONAL_LAYOUT_KEYS = new Set([
     'idxButtonLogMode',
     'idxAudioMode',
+    'idxShowErrorLedsRtc',
+    'idxShowErrorLedsSd',
+    'idxLowBatteryAutoStop',
 ]);
+/** The wide-range accel's rate options in a low-power mode, by field key. */
+const WR_ACCEL_RATE_LOW_POWER_OPTIONS = Object.freeze({
+    'wrAccelRate.lsm303dlhc': SHIMMER3_LSM303DLHC_ACCEL_RATE_LPM_OPTIONS,
+    'wrAccelRate.lsm303ah': SHIMMER3_LSM303AH_ACCEL_RATE_LPM_OPTIONS,
+    'wrAccelRate.lis2dw12': SHIMMER3_LIS2DW12_ACCEL_RATE_LPM_OPTIONS,
+});
+/**
+ * Whether an image's wide-range accelerometer is in a low-power mode, for
+ * {@link InfoMemFieldsForOptions.wrAccelLowPower}. On a Shimmer3 that is
+ * ConfigSetupByte0 bit 1 (`wrAccelLpm`, Java's `mLowPowerAccelWR`). On a
+ * Shimmer3R it is bit 0 clear: the firmware gives the LIS2DW12
+ * `(bit 0 << 2) | low-power mode`, so with bit 0 clear the part runs a
+ * low-power mode whatever bit 1 says.
+ */
+function readWrAccelLowPower(image, layout) {
+    const byte = image[layout.idxConfigSetupByte0] ?? 0;
+    return layout.isShimmer3R ? (byte & 0x01) === 0 : (byte & 0x02) !== 0;
+}
 /**
  * The pressure-resolution labels for each part, as the Java driver's sensor
  * classes list them (SensorBMP180/280/390/581) and shimmer-host-core offers
@@ -20744,9 +20935,13 @@ function infoMemFieldsFor(generation, layout, opts = {}) {
     return SHIMMER3_INFOMEM_FIELD_SCHEMA.filter((f) => f.appliesTo.includes(generation) &&
         (layout
             ? typeof layout[f.layoutKey] === 'number'
-            : !CONDITIONAL_LAYOUT_KEYS.has(f.layoutKey))).map((f) => f.configKey === 'imu.pressureOversampling'
-        ? { ...f, options: PRESSURE_RESOLUTION_OPTIONS[part] }
-        : f);
+            : !CONDITIONAL_LAYOUT_KEYS.has(f.layoutKey))).map((f) => {
+        if (f.configKey === 'imu.pressureOversampling') {
+            return { ...f, options: PRESSURE_RESOLUTION_OPTIONS[part] };
+        }
+        const lowPower = opts.wrAccelLowPower ? WR_ACCEL_RATE_LOW_POWER_OPTIONS[f.key] : undefined;
+        return lowPower ? { ...f, options: lowPower } : f;
+    });
 }
 /**
  * Expansion-board revision that marks a Shimmer3 base board as "new IMU"
@@ -20801,6 +20996,155 @@ function inferShimmer3Generation(ctx, expansionBoard) {
     return shimmer3ImuGenerationOfBoard(ctx.hardwareVersion, board) === 'new'
         ? 'shimmer3-new-imu'
         : 'shimmer3-old-imu';
+}
+
+/**
+ * The calibration blocks of an InfoMem image follow the ranges in it
+ * (DEV-1799).
+ *
+ * Each inertial sensor's 21-byte calibration block (offset, sensitivity,
+ * alignment) holds the calibration **for the range the configuration selects**.
+ * The Java driver writes each sensor's calibration in use for its current range
+ * (`configBytesGenerate`, after the range setters' `updateCurrent*CalibInUse`),
+ * and the firmware copies each block a configuration write carries into its
+ * calibration dump **under the sensor's current range**
+ * (log-and-stream-common `Calibration/shimmer_calibration.c`,
+ * `ShimCalib_configBytesWriteToCalibDump`). So a host that changes a range and
+ * leaves the block as it was writes the old range's calibration as the new
+ * range's, both into the configuration and into the unit's own dump.
+ *
+ * {@link applyCalibrationRules} is the image-level rule a host calls before it
+ * writes, as it calls `applyTcxoRule`:
+ *
+ * - **A range change** rewrites that sensor's block with the unit's own
+ *   calibration for the new range, from its calibration dump, else the Java
+ *   driver's default for the range (`getDefaultCalibration`). Covered: the Shimmer3R's
+ *   low-noise accel (LSM6DSV), the wide-range accel (LSM303DLHC, LSM303AH,
+ *   LIS2DW12), the gyro (MPU9x50, LSM6DSV), the Shimmer3's LSM303DLHC mag, and
+ *   the Shimmer3R's alt mag (LIS3MDL), whose block is at 154, not the mag's 76.
+ * - **A Shimmer3R's alt accel (ADXL371) turned on with a blank block** at 133
+ *   gets its one range's calibration the same way, the default being
+ *   `getDefaultCalibration('shimmer3r', 'altAccel', 0)`. A blank block is all
+ *   0xFF or all 0x00, which the firmware and this SDK read as "none stored".
+ *
+ * The LSM303DLHC mag is one place this goes beyond the Java driver:
+ * `SensorLSM303DLHC.setLSM303MagRange` updates the wide-range accel's
+ * calibration in use instead of the mag's, so Consensys leaves the mag block as
+ * it was. The firmware stores it under the new range all the same.
+ *
+ * HARDWARE-VERIFY: from the Java driver and the firmware source, checked by
+ * tests only. No unit has had a range changed through this rule and its dump
+ * read back.
+ */
+/** Each range field, the group whose calibration it selects, and the block it lands in. */
+const RANGE_BLOCKS = Object.freeze([
+    { key: 'lnAccelRange', group: 'lnAccel', block: 'idxAnalogAccelCalibration' },
+    { key: 'wrAccelRange', group: 'wrAccel', block: 'idxLSM303DLHCAccelCalibration' },
+    { key: 'wrAccelRange.lsm303ah', group: 'wrAccel', block: 'idxLSM303DLHCAccelCalibration' },
+    { key: 'gyroRange.mpu9x50', group: 'gyro', block: 'idxMPU9150GyroCalibration' },
+    { key: 'gyroRange.lsm6dsv', group: 'gyro', block: 'idxMPU9150GyroCalibration' },
+    { key: 'magRange.lsm303dlhc', group: 'mag', block: 'idxLSM303DLHCMagCalibration' },
+    { key: 'altMagRange.lis3mdl', group: 'altMag', block: 'idxLIS3MDLAltMagCalibration' },
+]);
+/** The calibration family of a part generation. */
+function imuFamilyOfGeneration(generation) {
+    if (generation === 'shimmer3r')
+        return 'shimmer3r';
+    return generation === 'shimmer3-new-imu' ? 'shimmer3-new' : 'shimmer3-old';
+}
+/** All 0xFF or all 0x00: no calibration stored (`parseKinematicCalibBlock` reads `null`). */
+function isBlank(bytes) {
+    let ff = true;
+    let zero = true;
+    for (let i = 0; i < bytes.length; i++) {
+        if ((bytes[i] & 0xff) !== 0xff)
+            ff = false;
+        if ((bytes[i] & 0xff) !== 0)
+            zero = false;
+    }
+    return ff || zero;
+}
+function slice(image, at) {
+    return Array.from({ length: GENERAL_CALIBRATION_LENGTH }, (_unused, i) => image[at + i] & 0xff);
+}
+/**
+ * The 21 bytes of the unit's calibration for a group and range: its dump's
+ * record, else the Java driver's default. Null when the family has no such
+ * group.
+ */
+function calibrationBlockFor(family, group, range, dump) {
+    const sensorId = calibSensorIdForGroup(family, group);
+    if (dump && sensorId !== undefined) {
+        const record = dump.records.find((r) => r.sensorId === sensorId &&
+            r.range === range &&
+            r.calibBytes.length >= GENERAL_CALIBRATION_LENGTH &&
+            !isBlank(r.calibBytes.subarray(0, GENERAL_CALIBRATION_LENGTH)));
+        if (record)
+            return Array.from(record.calibBytes.subarray(0, GENERAL_CALIBRATION_LENGTH));
+    }
+    const d = getDefaultCalibration(family, group, range);
+    if (!d)
+        return null;
+    const { offset, sensitivity, alignment } = d.calibration;
+    return Array.from(generateKinematicCalibBlock(offset, sensitivity, alignment, {
+        sensitivityScale: d.sensitivityScale,
+    }));
+}
+/** Write `block` at `at`, and return the offsets whose byte changed. */
+function writeBlock(image, at, block) {
+    const changed = [];
+    for (let i = 0; i < block.length; i++) {
+        if (image[at + i] !== block[i]) {
+            image[at + i] = block[i];
+            changed.push(at + i);
+        }
+    }
+    return changed;
+}
+/**
+ * Bring an image's calibration blocks into line with its ranges, in place
+ * (DEV-1799): a range that differs from `opts.previous` gets the unit's
+ * calibration for the new range, and a Shimmer3R's alt accel that is on with a
+ * blank block gets its calibration: the dump's, else the default.
+ *
+ * Call it before a write, with the image as read from the unit, or after each
+ * range edit with the image before that edit.
+ *
+ * @param image the working image, changed in place
+ * @param layout the device's resolved layout
+ * @param generation the part generation (`inferShimmer3Generation`)
+ * @param opts the previous image and, if read, the unit's calibration dump
+ * @returns the offsets of the bytes it changed, ascending; empty when none
+ */
+function applyCalibrationRules(image, layout, generation, opts) {
+    const family = imuFamilyOfGeneration(generation);
+    const fields = new Map(infoMemFieldsFor(generation, layout).map((f) => [f.key, f]));
+    const prev = Uint8Array.from(Array.from({ length: image.length }, (_u, i) => opts.previous[i] ?? 0));
+    const changed = [];
+    for (const { key, group, block } of RANGE_BLOCKS) {
+        const field = fields.get(key);
+        const at = layout[block];
+        if (!field || typeof at !== 'number')
+            continue;
+        const range = readInfoMemFieldValue(image, field, layout);
+        const before = readInfoMemFieldValue(prev, field, layout);
+        if (typeof range !== 'number' || range === before)
+            continue;
+        const bytes = calibrationBlockFor(family, group, range, opts.dump);
+        if (bytes)
+            changed.push(...writeBlock(image, at, bytes));
+    }
+    // The alt accel's one range, on a Shimmer3R with it on and its block blank.
+    if (layout.isShimmer3R) {
+        const at = layout.idxADXL371AltAccelCalibration;
+        const enabled = ((image[layout.idxSensors2] & 0xff) << 16) & SensorBitmapShimmer3.SENSOR_ACCEL_ALT;
+        if (enabled && isBlank(slice(image, at))) {
+            const bytes = calibrationBlockFor(family, 'altAccel', 0, opts.dump);
+            if (bytes)
+                changed.push(...writeBlock(image, at, bytes));
+        }
+    }
+    return changed.sort((a, b) => a - b);
 }
 
 /**
@@ -20949,26 +21293,30 @@ function deriveLsm6dsvAccelGyroRate(opts) {
     return LSM6DSV_LADDER[LSM6DSV_LADDER.length - 1][1];
 }
 /**
- * The rate to store when the IMU's enabled state has just changed, mirroring
- * `setDefaultLSM6DSVGyroSensorConfig`: enabling clears low-power, disabling
- * sets it.
+ * The rate to store when the gyro or the low-noise accelerometer has just been
+ * turned on or off. The two share this one rate, so pass whether **either** is
+ * on once the change is applied.
  *
- * Disabling therefore parks the sensor at 1.875 Hz rather than powering it
- * down, which is what Java does and is the state that stranded a device when
- * something later enabled the channel without re-deriving. Enabling is the only
- * thing that clears it.
+ * - **Either on:** the rate for the packet rate, out of low-power mode, as
+ *   `setDefaultLSM6DSVGyroSensorConfig(true)` leaves it. That includes the gyro
+ *   turned off while the low-noise accelerometer stays on: Java would put the
+ *   LSM6DSV in its low-power mode there (code 1, 1.875 Hz), which repeats each
+ *   reading about 27 times at 51.2 Hz on firmware before LogAndStream
+ *   v1.01.014. shimmer-host-core keeps the derived rate too.
+ * - **Both off:** power-down (code 0). Java's `setLowPowerGyro(true)` re-derives
+ *   with neither channel enabled (`setLSM6DSVGyroAccelRateFromFreq`), which
+ *   `getGyroRateFromFreq` answers with 0. Before 0.5.47 this gave 1.
  *
- * @param opts.enabled the state being applied
+ * @param opts.enabled whether the gyro or the low-noise accelerometer is on
+ *   once the change is applied
  * @param opts.samplingRateHz the configured packet rate
  */
 function deriveLsm6dsvRateOnEnableChange(opts) {
-    return opts.enabled
-        ? deriveLsm6dsvAccelGyroRate({
-            enabled: true,
-            samplingRateHz: opts.samplingRateHz,
-            lowPower: false,
-        })
-        : LSM6DSV_ODR.LOW_POWER;
+    return deriveLsm6dsvAccelGyroRate({
+        enabled: opts.enabled,
+        samplingRateHz: opts.samplingRateHz,
+        lowPower: false,
+    });
 }
 // ---------------------------------------------------------------------------
 // LIS2DW12 — Shimmer3R wide-range accelerometer
@@ -20998,9 +21346,10 @@ const LIS2DW12_ODR = Object.freeze({
     POWER_DOWN: 0,
     /**
      * `LIS2DW12_XL_ODR_1Hz6_LP_ONLY`: 1.6 Hz in a low-power mode, 12.5 Hz in high
-     * performance. Java's ladder gives it for `freq <= 12.5` (high performance,
-     * where it really is 12.5 Hz) and for every rate when low-power is asked for
-     * (where it is 1.6 Hz).
+     * performance. The high-performance ladder gives it for `freq <= 12.5`, where
+     * it really is 12.5 Hz, and the low-power ladder for `freq <= 1.6`. Java gave
+     * it for every rate in low-power mode; this SDK follows the firmware there
+     * (see {@link deriveLis2dw12AccelRate}).
      */
     LOW_POWER: 1,
 });
@@ -21028,14 +21377,36 @@ const LIS2DW12_LADDER = Object.freeze([
 /** The fastest ODR code, 1600 Hz in high performance. */
 const LIS2DW12_TOP_CODE$1 = 9;
 /**
- * The LIS2DW12 ODR code for a packet rate — `getAccelRateFromFreq(isEnabled,
- * freq, isLowPowerMode)`, same inputs, same results.
+ * The firmware's ladder for a low-power mode, as `[maxFreqHz, code]` pairs
+ * (log-and-stream-common `ShimConfig_lis2dw12OdrForFreq`, from LogAndStream
+ * v1.01.014): the slowest code that keeps up with the packet rate. Code 1
+ * (1.6 Hz in these modes) up to 1.6 Hz, then 12.5 Hz (code 2) to 100 Hz
+ * (code 5); above that code 6, the 200 Hz no low-power mode passes.
+ */
+const LIS2DW12_LOW_POWER_LADDER = Object.freeze([
+    [1.6, 1],
+    [12.5, 2],
+    [25, 3],
+    [50, 4],
+    [100, 5],
+]);
+/** The fastest low-power code that runs faster than the one below it: 200 Hz. */
+const LIS2DW12_LOW_POWER_TOP_CODE = 6;
+/**
+ * The LIS2DW12 ODR code for a packet rate.
+ *
+ * In high performance this is `getAccelRateFromFreq(isEnabled, freq,
+ * isLowPowerMode)`, same inputs, same results. In a low-power mode it is the
+ * firmware's ladder rather than Java's code 1 (DEV-1799, as shimmer-host-core
+ * has it since DEV-1798): Java answers 1.6 Hz whatever the packet rate, which
+ * firmware before LogAndStream v1.01.014 runs as written and later firmware
+ * raises to keep up (`ShimConfig_checkAndCorrectConfig`). So low power gives
+ * code 1 up to 1.6 Hz, 2 up to 12.5 Hz, 3 up to 25, 4 up to 50, 5 up to 100,
+ * else 6 (200 Hz, the most a low-power mode delivers).
  *
  * @param opts.enabled whether the wide-range accelerometer is enabled
  * @param opts.samplingRateHz the configured packet rate
- * @param opts.lowPower Java's `mLowPowerAccelWR`. When set, Java answers code 1
- *   (1.6 Hz in a low-power mode) whatever the packet rate. A host that never
- *   wants a rate below its packet rate passes false
+ * @param opts.lowPower Java's `mLowPowerAccelWR`, ConfigSetupByte0 bit 1
  * @returns the ODR code to store in ConfigSetupByte0 bits 4-7. A non-finite or
  *   non-positive packet rate gives power-down, as
  *   {@link deriveLsm6dsvAccelGyroRate} does, rather than Java's fall-through
@@ -21043,16 +21414,17 @@ const LIS2DW12_TOP_CODE$1 = 9;
 function deriveLis2dw12AccelRate(opts) {
     if (!opts.enabled)
         return LIS2DW12_ODR.POWER_DOWN;
-    if (opts.lowPower)
-        return LIS2DW12_ODR.LOW_POWER;
     const hz = opts.samplingRateHz;
     if (!Number.isFinite(hz) || hz <= 0)
         return LIS2DW12_ODR.POWER_DOWN;
-    for (const [maxHz, code] of LIS2DW12_LADDER) {
+    const [ladder, top] = opts.lowPower
+        ? [LIS2DW12_LOW_POWER_LADDER, LIS2DW12_LOW_POWER_TOP_CODE]
+        : [LIS2DW12_LADDER, LIS2DW12_TOP_CODE$1];
+    for (const [maxHz, code] of ladder) {
         if (hz <= maxHz)
             return code;
     }
-    return LIS2DW12_TOP_CODE$1;
+    return top;
 }
 /**
  * What to store when the wide-range accelerometer's enabled state has just
@@ -21091,6 +21463,28 @@ function deriveLis2dw12ConfigOnEnableChange(opts) {
         range: 0,
         lowPower: true,
         highPerformance: false,
+    };
+}
+/**
+ * What to store when the wide-range accelerometer's low-power setting has just
+ * changed — `SensorLIS2DW12.setLowPowerAccelWR(enable)` (DEV-1799): bit 1 to
+ * `lowPower`, bit 0 (high performance) to its opposite, and the rate re-derived
+ * for the mode by {@link deriveLis2dw12AccelRate}. The range is kept.
+ *
+ * Writing bit 1 alone leaves bit 0 as it was, and on this part bit 0 is the one
+ * the firmware goes by, so turning low power off without this left the part in
+ * a low-power mode.
+ *
+ * @param opts.enabled whether the wide-range accelerometer is on
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower the low-power setting being applied
+ */
+function deriveLis2dw12ConfigOnLowPowerChange(opts) {
+    return {
+        rate: deriveLis2dw12AccelRate(opts),
+        range: null,
+        lowPower: opts.lowPower,
+        highPerformance: !opts.lowPower,
     };
 }
 // ---------------------------------------------------------------------------
@@ -21158,6 +21552,182 @@ function deriveMpu9x50RateOnEnableChange(opts) {
         samplingRateHz: opts.samplingRateHz,
         lowPower,
     });
+}
+/** The first code whose limit the rate passes, or `top`. */
+function climb(hz, ladder, top, strict) {
+    for (const [limit, code] of ladder) {
+        if (strict ? hz < limit : hz <= limit)
+            return code;
+    }
+    return top;
+}
+/** `SensorLSM303DLHC.getAccelRateFromFreq`, high-resolution branch, above 1 Hz. */
+const LSM303DLHC_ACCEL_LADDER = Object.freeze([
+    [10, 2],
+    [25, 3],
+    [50, 4],
+    [100, 5],
+    [200, 6],
+    [400, 7],
+]);
+/** `SensorLSM303AH.getAccelRateFromFreq`, low-power branch (`freq < limit`). */
+const LSM303AH_ACCEL_LOW_POWER_LADDER = Object.freeze([
+    [1, 8],
+    [12.5, 9],
+    [25, 10],
+    [50, 11],
+    [100, 12],
+    [200, 13],
+    [400, 14],
+]);
+/** `SensorLSM303AH.getAccelRateFromFreq`, high-resolution branch (`freq < limit`). */
+const LSM303AH_ACCEL_LADDER = Object.freeze([
+    [12.5, 1],
+    [25, 2],
+    [50, 3],
+    [100, 4],
+    [200, 5],
+    [400, 6],
+    [800, 7],
+    [1600, 8],
+    [3200, 9],
+]);
+/** `SensorLSM303DLHC.getMagRateFromFreq`, below its low-power cap. */
+const LSM303DLHC_MAG_LADDER = Object.freeze([
+    [0.75, 0],
+    [1, 1],
+    [3, 2],
+    [7.5, 3],
+    [15, 4],
+    [30, 5],
+    [75, 6],
+]);
+/** `SensorLSM303AH.getMagRateFromFreqForSensor` (`freq < limit`). */
+const LSM303AH_MAG_LADDER = Object.freeze([
+    [10, 0],
+    [20, 1],
+    [50, 2],
+]);
+/**
+ * The wide-range accel's ODR code for a packet rate —
+ * `getAccelRateFromFreq(isEnabled, freq, isLowPowerMode)` of the part, same
+ * inputs, same results.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled whether the wide-range accelerometer is on
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower ConfigSetupByte0 bit 1 (Java's `mLowPowerAccelWR`):
+ *   10 Hz on an LSM303DLHC above 1 Hz, codes 8-15 on an LSM303AH
+ * @returns the code for ConfigSetupByte0 bits 4-7; power-down while off or for
+ *   a non-finite or non-positive packet rate
+ */
+function deriveLsm303AccelRate(opts) {
+    const hz = opts.samplingRateHz;
+    if (!opts.enabled || !Number.isFinite(hz) || hz <= 0)
+        return 0;
+    if (opts.part === 'lsm303dlhc') {
+        if (hz <= 1)
+            return 1;
+        if (opts.lowPower)
+            return 2;
+        return climb(hz, LSM303DLHC_ACCEL_LADDER, 9, false);
+    }
+    return opts.lowPower
+        ? climb(hz, LSM303AH_ACCEL_LOW_POWER_LADDER, 15, true)
+        : climb(hz, LSM303AH_ACCEL_LADDER, 10, true);
+}
+/**
+ * The mag's ODR code for a packet rate — `getMagRateFromFreq(isEnabled, freq,
+ * isLowPowerMode)` of the part, same inputs, same results.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled whether the mag is on
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower Java's `mLowPowerMag`: at most 15 Hz on an LSM303DLHC,
+ *   20 Hz on an LSM303AH
+ * @returns the code for ConfigSetupByte2 bits 2-4; 0 while off or for a
+ *   non-finite or non-positive packet rate
+ */
+function deriveLsm303MagRate(opts) {
+    const hz = opts.samplingRateHz;
+    if (!opts.enabled || !Number.isFinite(hz) || hz <= 0)
+        return 0;
+    if (opts.part === 'lsm303dlhc') {
+        if (opts.lowPower && hz > 7.5)
+            return 4;
+        return climb(hz, LSM303DLHC_MAG_LADDER, 7, false);
+    }
+    if (opts.lowPower && hz >= 10)
+        return 1;
+    return climb(hz, LSM303AH_MAG_LADDER, 3, true);
+}
+/**
+ * What to store when the wide-range accelerometer's low-power setting has just
+ * changed — `SensorLSM303.setLowPowerAccelWR(enable)`: bit 1 to `lowPower`,
+ * high resolution (bit 0) to its opposite, and the rate re-derived for the
+ * mode. The range is kept.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled whether the wide-range accelerometer is on
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.lowPower the low-power setting being applied
+ */
+function deriveLsm303AccelConfigOnLowPowerChange(opts) {
+    return {
+        rate: deriveLsm303AccelRate(opts),
+        range: null,
+        lowPower: opts.lowPower,
+        highResolution: !opts.lowPower,
+    };
+}
+/**
+ * What to store when the wide-range accelerometer has just been turned on or
+ * off — `setDefaultLsm303AccelSensorConfig`. On: low power off, high
+ * resolution on, the rate derived, the range kept. Off: range 0 (±2 g), low
+ * power on, high resolution off, power-down.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled the state being applied
+ * @param opts.samplingRateHz the configured packet rate
+ */
+function deriveLsm303AccelConfigOnEnableChange(opts) {
+    const d = deriveLsm303AccelConfigOnLowPowerChange({ ...opts, lowPower: !opts.enabled });
+    return opts.enabled ? d : { ...d, range: 0 };
+}
+/**
+ * What to store for the wide-range accelerometer when the packet rate has just
+ * changed — `SensorLSM303.setSensorSamplingRate`: low power off, high
+ * resolution on, and the rate derived for the new packet rate (power-down while
+ * the accelerometer is off). The range is kept.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled whether the wide-range accelerometer is on
+ * @param opts.samplingRateHz the new packet rate
+ */
+function deriveLsm303AccelConfigOnRateChange(opts) {
+    return deriveLsm303AccelConfigOnLowPowerChange({ ...opts, lowPower: false });
+}
+/**
+ * What to store for the mag when it has just been turned on or off, or when
+ * the packet rate has changed.
+ *
+ * - **On, or a packet-rate change** (`setDefaultLsm303MagSensorConfig(true)`,
+ *   `setSensorSamplingRate`): out of low power, the rate derived for the packet
+ *   rate (0 while the mag is off). The range is kept.
+ * - **Turned off** (`setDefaultLsm303MagSensorConfig(false)`): rate 0 and, on an
+ *   LSM303DLHC, range 1 (±1.3 Ga), the lowest it has. The LSM303AH has one
+ *   range, so its range is left alone.
+ *
+ * @param opts.part the Shimmer3's IMU part
+ * @param opts.enabled whether the mag is on once the change is applied
+ * @param opts.samplingRateHz the configured packet rate
+ * @param opts.turnedOff true when this change is the mag being turned off, so
+ *   that the range is reset; leave it out for a packet-rate change
+ */
+function deriveLsm303MagConfig(opts) {
+    const rate = deriveLsm303MagRate({ ...opts, lowPower: false });
+    const range = opts.turnedOff && opts.part === 'lsm303dlhc' ? 1 : null;
+    return { rate, range };
 }
 
 /**
@@ -21529,6 +22099,11 @@ const DATA_RATE_TAIL_BYTES = 24;
  */
 const STOP_DRAIN_MAX_MS = 3000;
 const STOP_DRAIN_POLL_MS = 50;
+/**
+ * The payload of GET_VBATT's reply, `[0x8A][0x94][adc lo][adc hi][charger]`:
+ * the firmware's `BattStatusRaw` (`Battery/shimmer_battery.h`).
+ */
+const VBATT_PAYLOAD_BYTES = 3;
 // ---------------------------------------------------------------------------
 // Stray-ACK tolerance
 // ---------------------------------------------------------------------------
@@ -21572,7 +22147,9 @@ function withoutLeadingAck(msg) {
  * (`ShimSens_checkStartLoggingConditions`). Firmware released so far ACKs a
  * start it cannot carry out and does nothing (START_SDBT then streams alone),
  * so there this error never comes and the status bits are what tell. Firmware
- * that NACKs such a start starts nothing, not even the stream.
+ * with FEATURE_LOG_START_NACK NACKs such a start instead, for a connection that
+ * opted in ({@link Shimmer3RClient.setLogStartNack}, at connect by default),
+ * and starts nothing, not even the stream.
  */
 class LogStartRefusedError extends Error {
     constructor(command) {
@@ -21801,6 +22378,12 @@ class Shimmer3RClient extends BaseShimmerClient {
          * are re-framed even over BLE with no CRC ({@link _reframing}).
          */
         this._eventFramesPossible = false;
+        /**
+         * Whether this link is opted in to the refused-log-start NACK: true once the
+         * firmware ACKed `[0xB7][4][1]`, false when it was not asked, NACKed it or
+         * was opted out. The firmware clears it on connect and disconnect.
+         */
+        this._logStartNack = false;
         /** Re-framing accumulator, used only while {@link _reframing}. */
         this._ctrlBuf = new Uint8Array(0);
         /** A stop's drain of the stream tail, while one runs; commands wait for it. */
@@ -22160,6 +22743,28 @@ class Shimmer3RClient extends BaseShimmerClient {
                 this._log('ACK detected at start of notify (expected)');
                 this._expectingAck = Math.max(0, this._expectingAck - 1);
                 let remainder = chunk.slice(1);
+                /* While streaming, a read's reply is the read's, and what follows it in
+                   the same notification is not. A stop sent behind the read is answered
+                   straight after the reply, and the module can carry both in one
+                   notification: on a bench Shimmer3R over BLE with no CRC, a battery
+                   reading and the stop's ACK came as `ff 8a 94 34 0b 40 ff` (DEV-1700).
+                   Handed to the read whole, the stop's ACK went with it, and the stop ran
+                   to its drain's cap (3 of 3); a packet there was lost the same way. So
+                   the reply is cut at its length, and the rest goes back through this
+                   handler below, as the notification of its own it would otherwise have
+                   been. On the same unit since, battery and status reads with a stop
+                   behind them: 6 of 6 stops ended at their ACK, in 68 to 120 ms. */
+                let after = null;
+                if (this._streaming &&
+                    remainder.length > 2 &&
+                    remainder[0] === OPCODES.INSTREAM_CMD_RESPONSE &&
+                    (remainder[1] === OPCODES.VBATT_RESPONSE || remainder[1] === OPCODES.STATUS_RESPONSE)) {
+                    const len = this._frameLength(remainder);
+                    if (len > 0 && len < remainder.length) {
+                        after = remainder.slice(len);
+                        remainder = remainder.slice(0, len);
+                    }
+                }
                 /* An event record frame is never a command's reply, but on a byte stream
                    it can be framed onto the ACK a command is waiting for - the opt-in's
                    own ACK and the first record, say. Deliver it, rather than let the
@@ -22205,6 +22810,8 @@ class Shimmer3RClient extends BaseShimmerClient {
                     }
                     this._lastAckRemainder = null;
                 }
+                if (after)
+                    this._handleFramedChunk(after);
                 return;
             }
             /* 1b) A lone NACK while a command waits for its answer, even with the
@@ -22448,6 +23055,7 @@ class Shimmer3RClient extends BaseShimmerClient {
         this._extraOptionalServices = opts.optionalServices ?? [];
         this._idleKeepAliveMs = checkedKeepAliveMs(opts.idleKeepAliveMs ?? BYTE_STREAM_LINK.KEEP_ALIVE_IDLE_MS);
         this._imuGenerationOption = opts.imuGeneration;
+        this._wantLogStartNack = opts.logStartNack ?? true;
     }
     /**
      * How long a byte-stream link may carry nothing before the client sends a
@@ -22650,6 +23258,28 @@ class Shimmer3RClient extends BaseShimmerClient {
             this._emitStatus(`Connected over ${t.kind} (${this._unframed ? 'byte stream, re-framing' : 'framed'})`);
         }
         await this._reestablishCrcMode();
+        if (this._wantLogStartNack && this._linkGeneration === link)
+            await this._optInLogStartNack();
+    }
+    /**
+     * Opt this link in to the refused-log-start NACK at connect
+     * ({@link setLogStartNack}). A failure is reported and the link goes on
+     * without it, never thrown: a refused start is then ACKed, as it is by every
+     * firmware without the feature, and the status bits still tell. A link lost
+     * while the opt-in is in flight reports nothing: the disconnect has said so,
+     * and there is no longer a link for a log start to be refused on.
+     */
+    async _optInLogStartNack() {
+        const link = this._linkGeneration;
+        try {
+            await this.setLogStartNack(true);
+        }
+        catch (e) {
+            if (this._linkGeneration !== link)
+                return;
+            this._emitStatus(`Could not opt in to the refused-log-start NACK (${e.message}); ` +
+                'a refused log start will be ACKed.');
+        }
     }
     /**
      * Re-apply a CRC the caller asked for on an earlier link.
@@ -22769,8 +23399,9 @@ class Shimmer3RClient extends BaseShimmerClient {
         this._timeline.setClockSet(null);
         this._rxBuf = new Uint8Array(0);
         this._ctrlBuf = new Uint8Array(0);
-        // The firmware clears the opt-in on every connect and disconnect
+        // The firmware clears the opt-ins on every connect and disconnect
         this._eventFramesPossible = false;
+        this._logStartNack = false;
         this._streaming = false;
         this._streamAligned = false;
         this._streamAlignRejects = 0;
@@ -23040,8 +23671,8 @@ class Shimmer3RClient extends BaseShimmerClient {
         // length this protocol layer cannot know — hand it straight to the parser,
         // which accumulates and so is already fragmentation-proof. The parser also
         // takes the bare ACKs and NACKs the firmware queues between packets, status
-        // replies and pushes, and event records (`_streamReplyLength`), though no
-        // other reply with more in it.
+        // replies and pushes, battery replies, and event records
+        // (`_streamReplyLength`), though no other reply with more in it.
         if (this._streaming) {
             this._appendRx(chunk);
             this._parseStreamIfPossible();
@@ -23755,6 +24386,59 @@ class Shimmer3RClient extends BaseShimmerClient {
         }
         this._emitStatus(`Event stream ${enabled ? 'on' : 'off'}`);
         return true;
+    }
+    /**
+     * Opt this connection in to (or out of) the NACK for a log start the
+     * firmware cannot carry out (SET_FEATURE / FEATURE_LOG_START_NACK,
+     * DEV-1701). Opted in, a START_LOGGING or START_SDBT sent while the sensor
+     * is docked, on USB power, without a card, with an SD file error or with
+     * logging off in byte 232 is NACKed and starts nothing, and
+     * {@link startLogging} and {@link startStreamingAndLogging} throw
+     * {@link LogStartRefusedError}. Without it the firmware ACKs such a start
+     * and does nothing.
+     *
+     * {@link connect} calls this unless
+     * {@link Shimmer3RClientOptions.logStartNack} is false. It lasts for this
+     * connection only: the firmware clears it on connect and on disconnect.
+     *
+     * @returns false when the firmware is older than SET_FEATURE and so is not
+     *   asked (`_hasSetFeature`: it would run the bytes as commands), or NACKs
+     *   feature 4, which is how firmware without the opt-in answers; true once
+     *   it is ACKed
+     */
+    async setLogStartNack(enabled) {
+        if (!this._transport)
+            throw new Error('Not connected (RX missing)');
+        const link = this._linkGeneration;
+        if (!(await this._hasSetFeature())) {
+            this._emitStatus('Log-start NACK not supported by this firmware (older than SET_FEATURE)');
+            return false;
+        }
+        this._emitStatus(`SET_FEATURE log-start-nack=${enabled ? 1 : 0} → waiting for ACK…`);
+        try {
+            await this._writeExpectingAck(new Uint8Array([OPCODES.SET_FEATURE, BT_FEATURE.LOG_START_NACK, enabled ? 1 : 0]), 1500);
+        }
+        catch (e) {
+            if (e instanceof Error && e.message === 'NACK received') {
+                if (this._linkGeneration === link)
+                    this._logStartNack = false;
+                this._emitStatus('Log-start NACK not supported by this firmware (feature 4 NACKed)');
+                return false;
+            }
+            throw e;
+        }
+        if (this._linkGeneration === link)
+            this._logStartNack = enabled;
+        this._emitStatus(`Log-start NACK ${enabled ? 'on' : 'off'}`);
+        return true;
+    }
+    /**
+     * Whether this connection is opted in to the refused-log-start NACK
+     * ({@link setLogStartNack}): if not, a log start the firmware cannot carry
+     * out is ACKed, and only {@link getStatus} tells that no log started.
+     */
+    get logStartNack() {
+        return this._logStartNack;
     }
     /**
      * Ask the device whether its firmware has the event channel, and with it
@@ -25774,8 +26458,9 @@ class Shimmer3RClient extends BaseShimmerClient {
      * The ACK says the command ran, not that a log started: firmware released so
      * far ACKs a start it cannot carry out (docked, on USB power, no card, an SD
      * file error, logging off in byte 232) and does nothing. Confirm with
-     * {@link getStatus} (`sdLogging`) or the next status push. Firmware that
-     * NACKs such a start makes this throw instead.
+     * {@link getStatus} (`sdLogging`) or the next status push. Firmware with
+     * FEATURE_LOG_START_NACK, on a connection opted in ({@link setLogStartNack},
+     * at connect by default), NACKs such a start, and this throws instead.
      *
      * @throws LogStartRefusedError when the firmware NACKs the start
      */
@@ -26361,9 +27046,9 @@ class Shimmer3RClient extends BaseShimmerClient {
      * in flight, in any CRC mode or over any link.
      */
     _streamReplyLength(buf, at, acksBefore = 0) {
-        const push = this._streamStatusPushLength(buf, at, acksBefore);
-        if (push !== RESYNC)
-            return push;
+        const instream = this._streamInstreamReplyLength(buf, at, acksBefore);
+        if (instream !== RESYNC)
+            return instream;
         const op = buf[at];
         /* An event record frame, which the firmware queues into the same ring. It
            carries its own CRC whatever the link's mode, so it vouches for itself as
@@ -26428,35 +27113,53 @@ class Shimmer3RClient extends BaseShimmerClient {
         wake?.();
     }
     /**
-     * The length of the status push at `buf[at]`, `[ACK][0x8A][0x71][status]` and
-     * the link CRC: `RESYNC` when `buf[at]` does not start one, `NEED_MORE` when
-     * the buffer ends before that can be told.
+     * The length of the status or battery message at `buf[at]`, behind the
+     * shared 0x8A prefix, and the link CRC: `RESYNC` when `buf[at]` does not
+     * start one, `NEED_MORE` when the buffer ends before that can be told. The
+     * firmware queues both into the same transmit ring as the packets, so while
+     * streaming they land between two of them.
      *
-     * The firmware sends it whenever docking, logging, streaming, the USB rail or
-     * the audio bits change, streaming or not, into the same transmit ring as the
-     * packets (`ShimBt_instreamStatusRespSend`, `Comms/shimmer_bt_uart.c`). The
-     * ACK is there only while the in-stream ACK prefix is on, which is the
-     * default. The CRC, when the link has one, covers every byte from the ACK.
+     * - **A status**, `[ACK][0x8A][0x71][status]`. GET_STATUS's reply, and the
+     *   push the firmware sends whenever docking, logging, streaming, the USB
+     *   rail or the audio bits change, streaming or not
+     *   (`ShimBt_instreamStatusRespSend`, `Comms/shimmer_bt_uart.c`). On a push
+     *   the ACK is there only while the in-stream ACK prefix is on, which is the
+     *   default. Its width is 1 or 2 bytes ({@link statusPayloadBytesFor}); until
+     *   the versions are read it is unknown, and nothing is taken.
+     * - **A battery reading**, `[ACK][0x8A][0x94][adc lo][adc hi][charger]`.
+     *   GET_VBATT's reply, and never sent unasked. `ShimBt_processCmd` stages
+     *   the command's ACK in front of every reply, whatever the in-stream ACK
+     *   prefix is set to, so one without it is not taken. Until this was taken
+     *   here, the parser resynced through it as junk, with the packet in front of
+     *   it, and a battery read while streaming timed out (DEV-1700).
      *
-     * With a CRC, the CRC tells, as for a bare ACK. With none, the push says
+     * The CRC, when the link has one, covers every byte from the ACK.
+     *
+     * With a CRC, the CRC tells, as for a bare ACK. With none, the message says
      * nothing for itself, so it is taken only where the byte after it starts a
      * data packet or another reply, and it never vouches for the packet in front
      * of it: that packet's end is still found by the timestamp test.
-     *
-     * The width is the status's, 1 or 2 bytes ({@link statusPayloadBytesFor});
-     * until the versions are read it is unknown, and nothing is taken.
      *
      * Run live on a Shimmer3R with DEV-99 firmware, over classic Bluetooth and
      * BLE with no CRC, a 1-byte and a 2-byte CRC: in every log, the push that
      * starts audio recording arrived between two packets about a second in, and
      * the one that ends it in the stop's tail.
+     *
+     * The battery reply has run on a Shimmer3R (LogAndStream v1.01.030,
+     * 51.2 Hz), a read 1 s into each stream over classic Bluetooth and BLE, with
+     * no CRC, a 1-byte and a 2-byte CRC, three reads in each: all 18 answered, in
+     * 8 to 120 ms, with no packet lost and no CRC failure (DEV-1700). Before,
+     * the same reads failed over classic Bluetooth in every CRC mode, and over
+     * BLE with a CRC, each losing the packet in front of the reply.
      */
-    _streamStatusPushLength(buf, at, acksBefore = 0) {
+    _streamInstreamReplyLength(buf, at, acksBefore = 0) {
         let i = at;
-        if (buf[i] === OPCODES.ACK_COMMAND_PROCESSED) {
-            /* An ACK that ends the buffer may yet start a push. Not while a stop's
-               ACK is due on a link with no CRC: it is taken as that ACK instead,
-               without waiting for the byte after it (_streamReplyLength). */
+        const acked = buf[i] === OPCODES.ACK_COMMAND_PROCESSED;
+        if (acked) {
+            /* An ACK that ends the buffer may yet start a status or a battery
+               reading. Not while a stop's ACK is due on a link with no CRC: it is
+               taken as that ACK instead, without waiting for the byte after it
+               (_streamReplyLength). */
             if (buf.length < i + 2) {
                 return crcTrailerBytes(this._crcMode) === 0 && this._stopAckDue(acksBefore)
                     ? RESYNC
@@ -26468,13 +27171,21 @@ class Shimmer3RClient extends BaseShimmerClient {
             return RESYNC;
         if (buf.length < i + 2)
             return NEED_MORE;
-        if (buf[i + 1] !== OPCODES.STATUS_RESPONSE)
+        let payload;
+        if (buf[i + 1] === OPCODES.STATUS_RESPONSE) {
+            const width = this._statusPayloadBytes;
+            if (width === null)
+                return RESYNC;
+            payload = width;
+        }
+        else if (buf[i + 1] === OPCODES.VBATT_RESPONSE && acked) {
+            payload = VBATT_PAYLOAD_BYTES;
+        }
+        else {
             return RESYNC;
-        const width = this._statusPayloadBytes;
-        if (width === null)
-            return RESYNC;
+        }
         const trailer = crcTrailerBytes(this._crcMode);
-        const len = i - at + 2 + width + trailer;
+        const len = i - at + 2 + payload + trailer;
         if (buf.length < at + len)
             return NEED_MORE;
         if (trailer > 0)
@@ -26495,11 +27206,21 @@ class Shimmer3RClient extends BaseShimmerClient {
      * {@link _streamReplyLength} measures it. The run ends at a stop's ACK, which
      * ends the stream: what follows it is the control plane's
      * ({@link _endStreamAtStopAck}), and {@link _repliesReachStopAck} says so.
+     *
+     * The commands written before the stop are answered first, so their ACKs
+     * are counted on the way to it. That is a bare ACK, and the ACK in front of
+     * a reply {@link _takeStreamReply} gives to a read: a battery reading, which
+     * is always GET_VBATT's, and while status reads are in flight, the first
+     * status for each, ACK prefix and all. Counting only bare ACKs left a stop
+     * sent behind a battery or status read unrecognised, so over a link with no
+     * CRC the packet in front waited for the drain's cap, and the read timed out
+     * first (DEV-1700).
      */
     _streamRepliesLength(buf, at) {
         const bareAck = 1 + crcTrailerBytes(this._crcMode);
         let end = at;
         let acks = 0;
+        let statusReplies = 0;
         this._repliesReachStopAck = false;
         for (;;) {
             const n = this._streamReplyLength(buf, end, acks);
@@ -26513,6 +27234,16 @@ class Shimmer3RClient extends BaseShimmerClient {
                     return end + n - at;
                 }
                 acks++;
+            }
+            else if (buf[end] === OPCODES.ACK_COMMAND_PROCESSED &&
+                buf[end + 1] === OPCODES.INSTREAM_CMD_RESPONSE) {
+                if (buf[end + 2] === OPCODES.VBATT_RESPONSE)
+                    acks++;
+                else if (buf[end + 2] === OPCODES.STATUS_RESPONSE &&
+                    statusReplies < this._statusReadsInFlight) {
+                    statusReplies++;
+                    acks++;
+                }
             }
             end += n;
         }
@@ -26531,21 +27262,24 @@ class Shimmer3RClient extends BaseShimmerClient {
            seen ahead of the samples it followed. The stream is placed by the
            fastest packet so far. */
         this._streamHold.release();
-        /* A status: the answer to a status read in flight, or else a push, whose
-           ACK prefix acknowledges no command. A push is reported as an idle one
-           is, and never counted against a command waiting for its ACK. */
         const msg = frame ? withoutLeadingAck(frame) : null;
-        if (frame &&
-            msg &&
-            msg.length >= 2 &&
-            msg[0] === OPCODES.INSTREAM_CMD_RESPONSE &&
-            msg[1] === OPCODES.STATUS_RESPONSE) {
-            const status = frame.subarray(0, frame.length - crcTrailerBytes(this._crcMode));
-            if (this._statusReadsInFlight > 0)
-                this._takeStreamStatusReply(status);
-            else
-                this._maybeEmitDeviceStatus(status);
-            return;
+        if (frame && msg && msg.length >= 2 && msg[0] === OPCODES.INSTREAM_CMD_RESPONSE) {
+            const reply = frame.subarray(0, frame.length - crcTrailerBytes(this._crcMode));
+            /* A status: the answer to a status read in flight, or else a push, whose
+               ACK prefix acknowledges no command. A push is reported as an idle one
+               is, and never counted against a command waiting for its ACK. */
+            if (msg[1] === OPCODES.STATUS_RESPONSE) {
+                if (this._statusReadsInFlight > 0)
+                    this._takeStreamCommandReply(reply, 'Status');
+                else
+                    this._maybeEmitDeviceStatus(reply);
+                return;
+            }
+            // A battery reading, which is only ever GET_VBATT's answer (DEV-1700)
+            if (msg[1] === OPCODES.VBATT_RESPONSE) {
+                this._takeStreamCommandReply(reply, 'Battery');
+                return;
+            }
         }
         if (op === OPCODES.INSTREAM_CMD_RESPONSE) {
             if (frame)
@@ -26580,43 +27314,68 @@ class Shimmer3RClient extends BaseShimmerClient {
         this._log('ACK between stream packets, with no command waiting for it; dropped');
     }
     /**
-     * Hand a status found between stream packets to the {@link getStatus} in
-     * flight, as {@link _handleFramedChunk} hands over one that arrives in a
-     * notification of its own.
+     * Hand a reply found between stream packets to the read in flight, as
+     * {@link _handleFramedChunk} hands over one that arrives in a notification of
+     * its own: a status to {@link getStatus}, a battery reading to
+     * {@link getBattery}.
      *
-     * The firmware answers GET_STATUS with `[ACK][0x8A][0x71][status]`, staging
-     * the ACK at the front of the reply whatever the in-stream ACK prefix is set
-     * to (`ShimBt_processCmd`, `Comms/shimmer_bt_uart.c`). A push with the prefix
-     * on is the same bytes, so while a read is in flight the first status to land
-     * is taken as its answer, as it is over BLE. Before this, the stream parser
-     * gave every status to the push path, which drops one while a read is in
-     * flight because it is that read's answer, and nothing handed it to the read:
-     * over a byte stream, or with a link CRC on, a status read while streaming
-     * failed with "ACK timeout" although its reply had arrived (DEV-1698).
+     * The firmware answers GET_STATUS with `[ACK][0x8A][0x71][status]` and
+     * GET_VBATT with `[ACK][0x8A][0x94][adc lo][adc hi][charger]`, staging the
+     * ACK at the front of the reply whatever the in-stream ACK prefix is set to
+     * (`ShimBt_processCmd`, `Comms/shimmer_bt_uart.c`). A status push with the
+     * prefix on is the same bytes as a status reply, so while a status read is in
+     * flight the first status to land is taken as its answer, as it is over BLE.
+     * Before this, the stream parser gave every status to the push path, which
+     * drops one while a read is in flight because it is that read's answer, and
+     * nothing handed it to the read: over a byte stream, or with a link CRC on, a
+     * status read while streaming failed with "ACK timeout" although its reply
+     * had arrived (DEV-1698). A battery reading was not taken at all, and the
+     * read failed the same way (DEV-1700).
      *
      * An ACK in front, while a command waits for one, is the read's ACK, and the
-     * status behind it goes over as that ACK's remainder, synchronously, as
+     * reply behind it goes over as that ACK's remainder, synchronously, as
      * {@link _waitForAck} expects. Otherwise the read has had its ACK already, so
-     * the status goes to its {@link _waitForInstreamResponse}.
+     * the reply goes to its {@link _waitForInstreamResponse}. The ACK it had was
+     * then one owed to a command that does not wait for it ({@link toggleLed}
+     * while streaming), counted as the read's because the count is not a queue,
+     * so this ACK settles that command's. Left owing, it would make a stop's ACK
+     * look like that command's, and the stop would wait for its cap instead of
+     * ending at its ACK.
      *
-     * Run on a Shimmer3R (LogAndStream v1.01.030, 51.2 Hz) over classic
-     * Bluetooth and BLE, with no CRC, a 1-byte and a 2-byte CRC, three reads in
-     * each: every read answered, in 7 to 127 ms, with no packet lost.
+     * The status hand-over has run on a Shimmer3R (LogAndStream v1.01.030,
+     * 51.2 Hz) over classic Bluetooth and BLE, with no CRC, a 1-byte and a
+     * 2-byte CRC, three reads in each: every read answered, in 7 to 127 ms, with
+     * no packet lost (DEV-1698).
      *
-     * @param status the whole message, CRC stripped, ACK prefix or not
+     * The battery hand-over has run on the same unit, in the same modes, three
+     * reads in each: all 18 answered, in 8 to 120 ms. So has a stop sent as soon
+     * as a battery read's command had gone, in each mode, over both links: every
+     * read answered and every stop ended at its ACK, in 9 to 94 ms (DEV-1700).
+     *
+     * HARDWARE-VERIFY: settling an ACK owed to {@link toggleLed} has run
+     * against a scripted device only, in each CRC mode, over a byte stream.
+     *
+     * @param reply the whole message, CRC stripped, ACK prefix or not
+     * @param what for the log
      */
-    _takeStreamStatusReply(status) {
-        let rsp = status;
-        if (status[0] === OPCODES.ACK_COMMAND_PROCESSED && this._expectingAck > 0) {
-            this._log('Status reply between stream packets (expected)');
-            this._expectingAck--;
-            rsp = status.slice(1);
-            this._lastAckRemainder = rsp;
-            this._emitTemp(new Uint8Array([OPCODES.ACK_COMMAND_PROCESSED]));
-            // Taken with the ACK, as a reply coalesced behind one always is
-            if (this._lastAckRemainder === null)
-                return;
-            this._lastAckRemainder = null;
+    _takeStreamCommandReply(reply, what) {
+        let rsp = reply;
+        if (reply[0] === OPCODES.ACK_COMMAND_PROCESSED) {
+            if (this._expectingAck > 0) {
+                this._log(`${what} reply between stream packets (expected)`);
+                this._expectingAck--;
+                rsp = reply.slice(1);
+                this._lastAckRemainder = rsp;
+                this._emitTemp(new Uint8Array([OPCODES.ACK_COMMAND_PROCESSED]));
+                // Taken with the ACK, as a reply coalesced behind one always is
+                if (this._lastAckRemainder === null)
+                    return;
+                this._lastAckRemainder = null;
+            }
+            else if (this._streamUnclaimedAcks > 0) {
+                this._streamUnclaimedAcks--;
+                this._log(`${what} reply between stream packets, after its read had taken an earlier ACK`);
+            }
         }
         this._emitTemp(withoutLeadingAck(rsp));
     }
@@ -26681,8 +27440,10 @@ class Shimmer3RClient extends BaseShimmerClient {
                 buf.length > wireBytes &&
                 buf[wireBytes] !== preamble) {
                 /* An event frame's own CRC vouches for it on any link, as a reply's
-                   does on a CRC'd one. A status push has no CRC of its own, so it
-                   vouches only on a CRC'd link (_streamStatusPushLength). */
+                   does on a CRC'd one. A status or battery reading has no CRC of its
+                   own, so it vouches only on a CRC'd link
+                   (_streamInstreamReplyLength). A battery reading always has its ACK
+                   in front, so it never starts 0x8A here. */
                 const eventFrame = buf[wireBytes] === OPCODES.INSTREAM_CMD_RESPONSE &&
                     buf[wireBytes + 1] !== OPCODES.STATUS_RESPONSE;
                 const vouchable = (crcBytes > 0 || eventFrame) && this._streamAligned;
@@ -27524,6 +28285,9 @@ class Shimmer3RClient extends BaseShimmerClient {
      * dock UART carries, so this reuses {@link parseBatteryStatus} rather than
      * adding a second reading of the same bytes — including its voltage curve and
      * the percentage it declines to report when the reading is out of range.
+     *
+     * While streaming, the reply lands between two packets, and the stream
+     * parser hands it over (DEV-1700).
      */
     async getBattery() {
         if (!this._transport)
@@ -27532,12 +28296,12 @@ class Shimmer3RClient extends BaseShimmerClient {
         const link = this._linkGeneration;
         const ackRemainder = await this._writeExpectingAck(new Uint8Array([OPCODES.GET_VBATT_COMMAND]), 1500);
         const rsp = ackRemainder &&
-            ackRemainder.length >= 5 &&
+            ackRemainder.length >= 2 + VBATT_PAYLOAD_BYTES &&
             ackRemainder[0] === OPCODES.INSTREAM_CMD_RESPONSE &&
             ackRemainder[1] === OPCODES.VBATT_RESPONSE
             ? ackRemainder
-            : await this._waitForInstreamResponse(OPCODES.VBATT_RESPONSE, 3, 1500, link);
-        const batt = parseBatteryStatus(rsp.subarray(2, 5));
+            : await this._waitForInstreamResponse(OPCODES.VBATT_RESPONSE, VBATT_PAYLOAD_BYTES, 1500, link);
+        const batt = parseBatteryStatus(rsp.subarray(2, 2 + VBATT_PAYLOAD_BYTES));
         const pct = batt.percentage === null ? 'n/a' : `${batt.percentage.toFixed(1)}%`;
         this._emitStatus(`Battery: ${batt.voltage.toFixed(3)} V (${pct}), charger ${batt.chargingStatus}`);
         return batt;
@@ -33845,7 +34609,8 @@ class SmartDockClient extends BaseShimmerClient {
  * "GSR cannot be used with ExG" at the level of a chosen ExG mode — which is
  * exactly what `'EXG'` is here. And Java's per-channel lists are asymmetric
  * where a derived channel is involved (PPG, the resistance amplifier, skin
- * temperature); this SDK models none of those, so its table is symmetric.
+ * temperature). This SDK models the GSR+ board's PPG as `'PPG'` (DEV-1799) and
+ * not the bridge amplifier's two probes, and its table is symmetric.
  *
  * **One firmware rule is deliberately absent.** `checkAndCorrectConfig` also
  * clears a chip's 16-bit ExG flag when its 24-bit flag is set
@@ -33877,9 +34642,41 @@ const INTERNAL_ADC_KEYS = Object.freeze([
     'SENSOR_INT_A2',
     'SENSOR_INT_A3',
 ]);
-/** The bitmap mask for one rule key; 0 for `'EXG'`, which owns no single bit. */
+/**
+ * The derived-sensor bit of the GSR+ board's PPG (DEV-1799): derived-sensor
+ * byte 0 bit 2, `PPG_12_13` in the Java driver's `SensorPPG`, the bit
+ * shimmer-host-core's `ppg` sets. With it set, the internal ADC line under it
+ * is the PPG's input, not an ADC channel of its own.
+ */
+const DERIVED_PPG_BIT = 0x04;
+/**
+ * The internal ADC lines the GSR+ board's PPG can be on: Shimmer3 A12 or A13,
+ * Shimmer3R A0 or A1 (`SENSOR_INT_A0`, `SENSOR_INT_A1`). The Java driver's
+ * default is A13 (`mPpgAdcSelectionGsrBoard`).
+ */
+const PPG_INPUT_KEYS = Object.freeze([
+    'SENSOR_INT_A0',
+    'SENSOR_INT_A1',
+]);
+/** The input a PPG turned on goes to when none is on: A13 (Shimmer3R A1). */
+const PPG_DEFAULT_INPUT = 'SENSOR_INT_A1';
+const PPG_INPUT_MASK = SensorBitmapShimmer3.SENSOR_INT_A0 | SensorBitmapShimmer3.SENSOR_INT_A1;
+/**
+ * The bitmap mask for one rule key: the four ExG bits for `'EXG'`, which owns
+ * no single bit, and the two input lines for `'PPG'`, which is on only with
+ * {@link DERIVED_PPG_BIT} set as well.
+ */
 function sensorRuleMask(key) {
-    return key === 'EXG' ? EXG_ANY_MASK : SensorBitmapShimmer3[key];
+    if (key === 'EXG')
+        return EXG_ANY_MASK;
+    if (key === 'PPG')
+        return PPG_INPUT_MASK;
+    return SensorBitmapShimmer3[key];
+}
+const toBigInt = (v) => typeof v === 'bigint' ? v : BigInt(Math.max(0, Math.trunc(v ?? 0)));
+/** Whether the PPG is on: its derived bit, and one of its input lines. */
+function ppgOn(enabledSensors, derivedSensors) {
+    return ((derivedSensors & BigInt(DERIVED_PPG_BIT)) !== 0n && (enabledSensors & PPG_INPUT_MASK) !== 0);
 }
 /**
  * Every pair that cannot be enabled together.
@@ -33973,6 +34770,44 @@ const CONFLICT_PAIRS = Object.freeze([
         firmware: false,
         shares: 'one ADC input (Shimmer3 A13, Shimmer3R A1)',
     },
+    // --- The GSR+ board's PPG (DEV-1799), SensorPPG's conflict lists: the two
+    // lines it can be on, the GSR+ board's other two, and the other boards.
+    {
+        a: 'PPG',
+        b: 'SENSOR_INT_A0',
+        firmware: false,
+        shares: 'its input lines (Shimmer3 A12 and A13, Shimmer3R A0 and A1)',
+    },
+    {
+        a: 'PPG',
+        b: 'SENSOR_INT_A1',
+        firmware: false,
+        shares: 'its input lines (Shimmer3 A12 and A13, Shimmer3R A0 and A1)',
+    },
+    {
+        a: 'PPG',
+        b: 'SENSOR_INT_A2',
+        firmware: false,
+        shares: 'the GSR+ board’s own ADC lines',
+    },
+    {
+        a: 'PPG',
+        b: 'SENSOR_INT_A3',
+        firmware: false,
+        shares: 'the GSR+ board’s own ADC lines',
+    },
+    {
+        a: 'PPG',
+        b: 'EXG',
+        firmware: false,
+        shares: 'the expansion connector — they are different boards',
+    },
+    {
+        a: 'PPG',
+        b: 'SENSOR_BRIDGE_AMP',
+        firmware: false,
+        shares: 'the expansion connector — they are different boards',
+    },
 ]);
 /** Conflicts for one key, resolved from the symmetric pair table. */
 function sensorConflicts(key) {
@@ -34016,6 +34851,8 @@ const EXP_POWER_REQUIRED = new Set([
     'SENSOR_GSR',
     'SENSOR_BRIDGE_AMP',
     'EXG',
+    // SensorPPG: the GSR+ board's PPG needs the rail as GSR does (DEV-1799).
+    'PPG',
 ]);
 /** Whether this sensor needs the expansion rail. */
 function requiresExpansionPower(key) {
@@ -34037,6 +34874,8 @@ const SR_BOARD = Object.freeze({
     EXG_UNIFIED: 47,
     PROTO3_MINI: 36,
     PROTO3_DELUXE: 38,
+    /** The ADXL377 200 g accelerometer board, which brings its lines out on internal ADCs. */
+    ACCEL_200G: 44,
     IMU: 31,
 });
 /** The boards a rule accepts on a generation; all of them when it is not known. */
@@ -34079,6 +34918,30 @@ const SHIMMER3R_ALT_PARTS_BOARD_IDS = Object.freeze([
  */
 const SHIMMER3_NO_ALT_SENSORS = 'the Java driver and Consensys offer it on a Shimmer4 only, and turn it off on a Shimmer3';
 /**
+ * Shimmer3 A12 and A13, Shimmer3R A0 and A1 (`SENSOR_INT_A0`, `SENSOR_INT_A1`):
+ * the Proto3 boards, the GSR+ board (where the PPG sits on them) and the 200 g
+ * board; not the bridge amplifier or ExG boards.
+ */
+const INT_A12_A13_RULE = Object.freeze({
+    boards: [
+        SR_BOARD.PROTO3_MINI,
+        SR_BOARD.PROTO3_DELUXE,
+        SR_BOARD.GSR,
+        SR_BOARD.GSR_UNIFIED,
+        SR_BOARD.ACCEL_200G,
+    ],
+    boardsByGeneration: {
+        shimmer3r: [SR_BOARD.PROTO3_DELUXE, SR_BOARD.GSR, SR_BOARD.GSR_UNIFIED, SR_BOARD.ACCEL_200G],
+    },
+    minRevisionByGeneration: {
+        shimmer3r: { [SR_BOARD.PROTO3_DELUXE]: 3, [SR_BOARD.GSR_UNIFIED]: 3 },
+    },
+    generations: ['shimmer3', 'shimmer3r'],
+    gate: 'block',
+    needs: 'a Proto3, GSR+ or 200 g accelerometer board (SR36, SR38, SR14, SR48 or SR44 on a ' +
+        'Shimmer3; SR38-3, SR14, SR48-3 or SR44 on a Shimmer3R)',
+});
+/**
  * What board and platform each sensor needs.
  *
  * Drawn from the Java driver's `mListOfCompatibleVersionInfo`
@@ -34087,12 +34950,14 @@ const SHIMMER3_NO_ALT_SENSORS = 'the Java driver and Consensys offer it on a Shi
  * `sensorMapCheckandCorrectHwDependencies` (`ShimmerDevice.java:2538-2551`)
  * enforces by disabling anything incompatible.
  *
- * The gate differs on purpose. A `'block'` sensor is one whose front end is
- * simply absent on the wrong board, so the channel would stream noise. The
- * internal ADC lines only `'warn'`: Java's per-line lists are
- * board-revision-specific and name boards this SDK's SR table does not carry
- * (the 200 g accelerometer, for one), so refusing on an incomplete table would
- * reject configurations that work.
+ * Every rule here is `'block'`: the front end, or the ADC line, is simply
+ * absent on the wrong board, so the channel would stream noise. The internal
+ * ADC lines were only `'warn'`, on one list shared by all four, until 0.5.47:
+ * they now carry the Java driver's list for each line
+ * (`listOfCompatibleVersionInfoIntExpA1`, `A12`, `A13`, `A14` and the
+ * Shimmer3R's `A10`, `A15`, `A16`, `A17`), which name the 200 g accelerometer
+ * board (SR44) too, and shimmer-host-core's `INT_A1_BOARDS`, `INT_A12_BOARDS`
+ * and `INT_A14_BOARDS` agree (DEV-1799).
  *
  * A sensor absent from this table has no hardware requirement.
  */
@@ -34151,23 +35016,48 @@ const HARDWARE_RULES = Object.freeze({
         gate: 'block',
         needs: 'an ECG/EMG board (SR37 or SR47 on a Shimmer3, SR47 on a Shimmer3R)',
     },
-    SENSOR_INT_A0: {
-        boards: [
-            SR_BOARD.GSR,
-            SR_BOARD.GSR_UNIFIED,
-            SR_BOARD.PROTO3_MINI,
-            SR_BOARD.PROTO3_DELUXE,
-            SR_BOARD.BRIDGE_AMP,
-            SR_BOARD.BRIDGE_AMP_UNIFIED,
-        ],
+    // The internal ADC lines, each with the Java driver's own list (DEV-1799). A
+    // Shimmer3R takes the Proto3 Deluxe and the GSR+ boards from revision 3, as
+    // the other unified boards.
+    SENSOR_INT_A3: {
+        // Shimmer3 A1, Shimmer3R A3: the Proto3 boards and the 200 g board.
+        boards: [SR_BOARD.PROTO3_MINI, SR_BOARD.PROTO3_DELUXE, SR_BOARD.ACCEL_200G],
+        boardsByGeneration: {
+            shimmer3: [SR_BOARD.PROTO3_MINI, SR_BOARD.PROTO3_DELUXE],
+            shimmer3r: [SR_BOARD.PROTO3_DELUXE, SR_BOARD.ACCEL_200G],
+        },
+        minRevisionByGeneration: { shimmer3r: { [SR_BOARD.PROTO3_DELUXE]: 3 } },
         generations: ['shimmer3', 'shimmer3r'],
-        gate: 'warn',
-        needs: 'a board with the internal expansion connector',
+        gate: 'block',
+        needs: 'a Proto3 board (SR36 or SR38 on a Shimmer3, SR38-3 or later on a Shimmer3R) or, on a ' +
+            'Shimmer3R, the 200 g accelerometer board (SR44)',
+    },
+    SENSOR_INT_A0: INT_A12_A13_RULE,
+    SENSOR_INT_A1: INT_A12_A13_RULE,
+    SENSOR_INT_A2: {
+        // Shimmer3 A14, Shimmer3R A2: the Proto3 boards and the 200 g board, not
+        // the GSR+ board, which uses the line itself.
+        boards: [SR_BOARD.PROTO3_MINI, SR_BOARD.PROTO3_DELUXE, SR_BOARD.ACCEL_200G],
+        boardsByGeneration: {
+            shimmer3r: [SR_BOARD.PROTO3_DELUXE, SR_BOARD.ACCEL_200G],
+        },
+        minRevisionByGeneration: { shimmer3r: { [SR_BOARD.PROTO3_DELUXE]: 3 } },
+        generations: ['shimmer3', 'shimmer3r'],
+        gate: 'block',
+        needs: 'a Proto3 board or the 200 g accelerometer board (SR36, SR38 or SR44 on a Shimmer3; ' +
+            'SR38-3 or later, or SR44, on a Shimmer3R)',
+    },
+    PPG: {
+        // SensorPPG: the GSR+ board, on either generation; on a Shimmer3R, SR14 or
+        // SR48 from revision 3, as shimmer-host-core's GSR_BOARDS (DEV-1799).
+        boards: [SR_BOARD.GSR, SR_BOARD.GSR_UNIFIED],
+        minRevisionByGeneration: { shimmer3r: { [SR_BOARD.GSR_UNIFIED]: 3 } },
+        generations: ['shimmer3', 'shimmer3r'],
+        gate: 'block',
+        needs: 'a GSR+ board (SR14 or SR48; SR48-3 or later on a Shimmer3R)',
     },
 });
-// The three remaining internal ADC lines share A0's rule.
-const INT_ADC_RULE = HARDWARE_RULES.SENSOR_INT_A0;
-const hardwareRuleFor = (key) => INTERNAL_ADC_KEYS.includes(key) ? INT_ADC_RULE : HARDWARE_RULES[key];
+const hardwareRuleFor = (key) => HARDWARE_RULES[key];
 // ---------------------------------------------------------------------------
 // Labels
 // ---------------------------------------------------------------------------
@@ -34183,6 +35073,7 @@ const GENERATION_LABELS = Object.freeze({
 });
 const BASE_LABELS = Object.freeze({
     EXG: 'ExG',
+    PPG: 'PPG',
     SENSOR_GSR: 'GSR',
     SENSOR_BRIDGE_AMP: 'Bridge amplifier',
     SENSOR_A_ACCEL: 'Low-noise accelerometer',
@@ -34216,6 +35107,19 @@ function sensorRuleLabel(key, generation) {
 // ---------------------------------------------------------------------------
 const isOn = (mask, key) => (mask & sensorRuleMask(key)) !== 0;
 /**
+ * Whether a key is on in a bitmap, with the PPG's derived bit: `'PPG'` needs
+ * it, and an input line under a PPG is the PPG's, not an ADC channel's
+ * (`handleSpecCasesBeforeSensorMapUpdatePerSensor`). `'EXG'` is the caller's.
+ */
+function keyOn(mask, derived, key) {
+    if (key === 'PPG')
+        return ppgOn(mask, derived);
+    if (PPG_INPUT_KEYS.includes(key) && ppgOn(mask, derived)) {
+        return false;
+    }
+    return isOn(mask, key);
+}
+/**
  * Is the ExG front end enabled?
  *
  * A host that owns an ExG mode control is the authority — its selection is what
@@ -34234,15 +35138,18 @@ function exgEnabled(state) {
 }
 const enabledKeys = (state) => {
     const keys = [];
+    const derived = toBigInt(state.derivedSensors);
     for (const key of Object.keys(SensorBitmapShimmer3)) {
         // The ExG bits are spoken for by the 'EXG' key.
         if (sensorRuleMask(key) & EXG_ANY_MASK)
             continue;
-        if (isOn(state.enabledSensors, key))
+        if (keyOn(state.enabledSensors, derived, key))
             keys.push(key);
     }
     if (exgEnabled(state))
         keys.push('EXG');
+    if (ppgOn(state.enabledSensors, derived))
+        keys.push('PPG');
     return keys;
 };
 /**
@@ -34254,9 +35161,16 @@ const enabledKeys = (state) => {
  * is deliberate in the Java driver — the internal ADC lines can be wired to
  * something that needs power without the driver knowing — so `null` in means
  * `null` out.
+ *
+ * Pass `derivedSensors` for the GSR+ board's PPG, which needs the rail
+ * (DEV-1799); without it, a PPG's input line counts as an internal ADC.
  */
-function deriveExpPower(enabledSensors, exgOn, current) {
-    const state = { enabledSensors, exgMode: exgOn ? 'on' : 'off' };
+function deriveExpPower(enabledSensors, exgOn, current, derivedSensors) {
+    const state = {
+        enabledSensors,
+        exgMode: exgOn ? 'on' : 'off',
+        derivedSensors,
+    };
     for (const key of enabledKeys(state)) {
         if (requiresExpansionPower(key))
             return 1;
@@ -34297,9 +35211,7 @@ function sensorAvailability(key, state) {
      * sensor's list of compatible boards (ShimmerDevice.isVerCompatibleWithAnyOf),
      * so sensorMapCheckandCorrectHwDependencies turns GSR, ExG, the bridge
      * amplifier and the internal ADC lines off; shimmer-host-core does the same
-     * (sensor_rules.rs, `fitted`). The ADC lines are blocked here too, not only
-     * warned about: their usual 'warn' covers a real board this table does not
-     * list, which a blank page is not.
+     * (sensor_rules.rs, `fitted`). The ADC lines are blocked here too.
      *
      * Only once the device has said what it is: with the generation unknown as
      * well, nothing has been read yet, and a host editing a configuration with no
@@ -34343,14 +35255,17 @@ function sensorAvailability(key, state) {
 }
 /** Everything known about one sensor's rules, for a tooltip. */
 function describeSensorRules(key, generation) {
-    if (key !== 'EXG' && !(key in SensorBitmapShimmer3)) {
-        throw new RangeError(`Unknown sensor rule key: ${String(key)}`);
-    }
+    assertRuleKey(key);
     const label = sensorRuleLabel(key, generation);
     const conflicts = sensorConflicts(key);
     const rule = hardwareRuleFor(key);
     const bit = sensorRuleMask(key);
-    const lines = [`${label} — bitmap 0x${bit.toString(16).padStart(6, '0')}`];
+    const lines = [
+        key === 'PPG'
+            ? `${label} — derived-sensor bit 0x${DERIVED_PPG_BIT.toString(16).padStart(2, '0')}, ` +
+                `on ${PPG_INPUT_KEYS.map((k) => sensorRuleLabel(k, generation)).join(' or ')}`
+            : `${label} — bitmap 0x${bit.toString(16).padStart(6, '0')}`,
+    ];
     if (conflicts.length) {
         lines.push('Cannot be enabled with: ' +
             conflicts
@@ -34377,6 +35292,12 @@ function describeSensorRules(key, generation) {
 // Toggling
 // ---------------------------------------------------------------------------
 const clearKey = (mask, key) => mask & ~sensorRuleMask(key);
+const PPG_DERIVED = BigInt(DERIVED_PPG_BIT);
+function assertRuleKey(key) {
+    if (key !== 'EXG' && key !== 'PPG' && !(key in SensorBitmapShimmer3)) {
+        throw new RangeError(`Unknown sensor rule key: ${String(key)}`);
+    }
+}
 /**
  * Enable or disable one sensor, correcting whatever that breaks.
  *
@@ -34391,19 +35312,29 @@ const clearKey = (mask, key) => mask & ~sensorRuleMask(key);
  * @returns the corrected bitmap, the derived rail, and a sentence per change.
  */
 function applySensorToggle(state, key, enabled) {
-    if (key !== 'EXG' && !(key in SensorBitmapShimmer3)) {
-        throw new RangeError(`Unknown sensor rule key: ${String(key)}`);
-    }
+    assertRuleKey(key);
     const changes = [];
     let mask = state.enabledSensors;
+    let derived = toBigInt(state.derivedSensors);
     let exgOff = false;
     const label = sensorRuleLabel(key, state.generation);
+    // The PPG's input, kept when it is already on: the one it is on, else A13.
+    const ppgInput = PPG_INPUT_KEYS.find((k) => ppgOn(mask, derived) && isOn(mask, k)) ?? PPG_DEFAULT_INPUT;
     if (enabled) {
         for (const c of sensorConflicts(key)) {
-            const on = c.key === 'EXG' ? exgEnabled({ ...state, enabledSensors: mask }) : isOn(mask, c.key);
+            const on = c.key === 'EXG'
+                ? exgEnabled({ ...state, enabledSensors: mask })
+                : keyOn(mask, derived, c.key);
             if (!on)
                 continue;
-            mask = clearKey(mask, c.key);
+            if (c.key === 'PPG') {
+                // A PPG going off takes its input line and its derived bit with it.
+                mask &= ~PPG_INPUT_MASK;
+                derived &= ~PPG_DERIVED;
+            }
+            else {
+                mask = clearKey(mask, c.key);
+            }
             if (c.key === 'EXG')
                 exgOff = true;
             const other = sensorRuleLabel(c.key, state.generation);
@@ -34418,25 +35349,42 @@ function applySensorToggle(state, key, enabled) {
             });
         }
     }
-    // 'EXG' owns no single bit: a host ORs in the width bits its preset chose.
-    if (key !== 'EXG') {
+    if (key === 'PPG') {
+        // ShimmerObject.handleSpecCasesBeforeSetSensorState: the PPG turns its input.
+        if (enabled) {
+            mask |= SensorBitmapShimmer3[ppgInput];
+            derived |= PPG_DERIVED;
+        }
+        else {
+            if (ppgOn(mask, derived))
+                mask &= ~SensorBitmapShimmer3[ppgInput];
+            derived &= ~PPG_DERIVED;
+        }
+    }
+    else if (key === 'EXG') {
+        // 'EXG' owns no single bit: a host ORs in the width bits its preset chose.
+        if (!enabled) {
+            mask = clearKey(mask, 'EXG');
+            exgOff = true;
+        }
+    }
+    else if (!enabled &&
+        PPG_INPUT_KEYS.includes(key) &&
+        ppgOn(mask, derived)) ;
+    else {
         mask = enabled ? mask | sensorRuleMask(key) : clearKey(mask, key);
     }
-    else if (!enabled) {
-        mask = clearKey(mask, 'EXG');
-        exgOff = true;
-    }
     const exgOn = key === 'EXG' ? enabled : exgEnabled({ ...state, enabledSensors: mask });
-    const expPower = deriveExpPower(mask, exgOn, state.expPower);
+    const expPower = deriveExpPower(mask, exgOn, state.expPower, derived);
     if (expPower !== (state.expPower ?? null)) {
         changes.push({
             key: 'expPower',
             from: state.expPower ?? 0,
             to: expPower ?? 0,
-            reason: expPowerReason(expPower, mask, exgOn, state),
+            reason: expPowerReason(expPower, mask, exgOn, { ...state, derivedSensors: derived }),
         });
     }
-    return { enabledSensors: mask, expPower, exgOff, exgOn, changes };
+    return { enabledSensors: mask, derivedSensors: derived, expPower, exgOff, exgOn, changes };
 }
 function expPowerReason(next, mask, exgOn, state) {
     if (next !== 1)
@@ -34496,17 +35444,25 @@ function checkSensorRules(state) {
     const violations = [];
     const changes = [];
     let mask = state.enabledSensors;
+    let derived = toBigInt(state.derivedSensors);
     let exgOn = exgEnabled(state);
     let exgOff = false;
     const drop = (key, reason) => {
-        mask = clearKey(mask, key);
+        if (key === 'PPG') {
+            // The PPG's input line and derived bit go with it.
+            mask &= ~PPG_INPUT_MASK;
+            derived &= ~PPG_DERIVED;
+        }
+        else {
+            mask = clearKey(mask, key);
+        }
         if (key === 'EXG') {
             exgOn = false;
             exgOff = true;
         }
         changes.push({ key, from: 1, to: 0, reason });
     };
-    const on = (key) => key === 'EXG' ? exgOn : isOn(mask, key) && (mask & sensorRuleMask(key)) !== 0;
+    const on = (key) => (key === 'EXG' ? exgOn : keyOn(mask, derived, key));
     // --- hardware and generation, first: a sensor the board does not have
     // cannot be part of any other rule's resolution.
     for (const key of enabledKeys(state)) {
@@ -34574,18 +35530,22 @@ function checkSensorRules(state) {
         }
     }
     // --- expansion power
-    const expPower = deriveExpPower(mask, exgOn, state.expPower);
+    const expPower = deriveExpPower(mask, exgOn, state.expPower, derived);
     const currentExpPower = state.expPower ?? null;
     if (expPower !== currentExpPower) {
-        const needing = enabledKeys({ ...state, enabledSensors: mask, exgMode: exgOn ? 'on' : 'off' })
+        const now = {
+            ...state,
+            enabledSensors: mask,
+            derivedSensors: derived,
+            exgMode: exgOn ? 'on' : 'off',
+        };
+        const needing = enabledKeys(now)
             .filter(requiresExpansionPower)
             .map((k) => sensorRuleLabel(k, state.generation));
         if (expPower === 1 && currentExpPower === 0) {
             violations.push({
                 kind: 'expPower',
-                sensors: needing.length
-                    ? enabledKeys({ ...state, enabledSensors: mask, exgMode: exgOn ? 'on' : 'off' }).filter(requiresExpansionPower)
-                    : [],
+                sensors: needing.length ? enabledKeys(now).filter(requiresExpansionPower) : [],
                 enforcedBy: 'host',
                 message: `${needing.join(' and ')} ${needing.length > 1 ? 'are' : 'is'} enabled but ` +
                     'expansion-board power is off: the board will not be powered, and its channels ' +
@@ -34596,14 +35556,83 @@ function checkSensorRules(state) {
             key: 'expPower',
             from: currentExpPower ?? 0,
             to: expPower ?? 0,
-            reason: expPowerReason(expPower, mask, exgOn, state),
+            reason: expPowerReason(expPower, mask, exgOn, now),
         });
     }
     return {
         violations,
-        derivations: { enabledSensors: mask, expPower, exgOff },
+        derivations: { enabledSensors: mask, expPower, exgOff, derivedSensors: derived },
         changes,
     };
+}
+/**
+ * The rule state an InfoMem image holds: its enabled-sensor bitmap (bytes
+ * 3-5), its derived-sensor bits (from `layout.idxDerivedSensors0`, the PPG's
+ * among them) and its expansion-power bit (ConfigSetupByte3 bit 0), with the
+ * hardware the host gives.
+ */
+function sensorRuleStateFromImage(image, layout, hardware = {}) {
+    const byte = (at) => (image[at] ?? 0) & 0xff;
+    const enabledSensors = byte(layout.idxSensors0) | (byte(layout.idxSensors1) << 8) | (byte(layout.idxSensors2) << 16);
+    let derivedSensors = 0n;
+    const derivedAt = [
+        layout.idxDerivedSensors0,
+        layout.idxDerivedSensors1,
+        layout.idxDerivedSensors2,
+    ];
+    derivedAt.forEach((at, i) => {
+        // An offset of 0 means the firmware has no such byte.
+        if (at > 0)
+            derivedSensors |= BigInt(byte(at)) << BigInt(8 * i);
+    });
+    const expPower = ((byte(layout.idxConfigSetupByte3) >> BIT_SHIFT.EXP_POWER) & 1);
+    return { ...hardware, enabledSensors, derivedSensors, expPower };
+}
+/**
+ * Re-derive the expansion-power bit of an image, in place (DEV-1799), as the
+ * Java driver does at every configuration write
+ * (`ShimmerDevice.checkIfInternalExpBrdPowerIsNeeded`): on while GSR, the
+ * bridge amplifier, ExG or the GSR+ board's PPG is on; left as it is while
+ * only an internal ADC line is, which may be wired to something that needs it;
+ * otherwise off.
+ *
+ * A host calls it before it writes, as it calls `applyTcxoRule`, so that an
+ * edit made anywhere (a sensor ticked, an ExG mode chosen, a board's sensors
+ * read back) leaves the rail as the Java driver and shimmer-host-core would.
+ *
+ * With `hardware` given, only the sensors the board carries count, as the
+ * driver turns the others off before it decides; without it, every enabled
+ * sensor does.
+ *
+ * @returns the offset of ConfigSetupByte3 if the bit changed, else empty
+ */
+function applyExpansionPowerRule(image, layout, hardware) {
+    const state = sensorRuleStateFromImage(image, layout, hardware ?? {});
+    let mask = state.enabledSensors;
+    let derived = toBigInt(state.derivedSensors);
+    let exgOn = exgEnabled(state);
+    if (hardware) {
+        for (const key of enabledKeys(state)) {
+            const a = sensorAvailability(key, state);
+            if (a.available || a.gate !== 'block')
+                continue;
+            if (key === 'EXG')
+                exgOn = false;
+            else if (key === 'PPG') {
+                mask &= ~PPG_INPUT_MASK;
+                derived &= ~PPG_DERIVED;
+            }
+            else
+                mask = clearKey(mask, key);
+        }
+    }
+    const next = deriveExpPower(mask, exgOn, state.expPower, derived);
+    if (next === null || next === state.expPower)
+        return [];
+    const at = layout.idxConfigSetupByte3;
+    const bit = 1 << BIT_SHIFT.EXP_POWER;
+    image[at] = (next ? image[at] | bit : image[at] & ~bit) & 0xff;
+    return [at];
 }
 
 /**
@@ -45316,6 +46345,7 @@ exports.DEFAULT_PPK2_MODIFIERS = DEFAULT_PPK2_MODIFIERS;
 exports.DEFAULT_RECONNECT_POLICY = DEFAULT_RECONNECT_POLICY;
 exports.DEFAULT_TRIAL_NAME = DEFAULT_TRIAL_NAME;
 exports.DERIVED_GYRO_ON_THE_FLY_CAL = DERIVED_GYRO_ON_THE_FLY_CAL;
+exports.DERIVED_PPG_BIT = DERIVED_PPG_BIT;
 exports.ESTIMATE_WINDOW_MS = ESTIMATE_WINDOW_MS;
 exports.EVENT_CHANNEL = EVENT_CHANNEL;
 exports.EVENT_CHANNEL_OPCODES = EVENT_CHANNEL_OPCODES;
@@ -45423,6 +46453,8 @@ exports.ObjectCluster = ObjectCluster;
 exports.PACKET_OVERHEAD_RESPONSE_DATA = PACKET_OVERHEAD_RESPONSE_DATA;
 exports.PACKET_OVERHEAD_RESPONSE_OTHER = PACKET_OVERHEAD_RESPONSE_OTHER;
 exports.POWER_DOWN_LABELS = POWER_DOWN_LABELS;
+exports.PPG_DEFAULT_INPUT = PPG_DEFAULT_INPUT;
+exports.PPG_INPUT_KEYS = PPG_INPUT_KEYS;
 exports.PPK2_BAUD_RATE = PPK2_BAUD_RATE;
 exports.PPK2_CMD = PPK2_CMD;
 exports.PPK2_SAMPLES_PER_SECOND = PPK2_SAMPLES_PER_SECOND;
@@ -45676,10 +46708,12 @@ exports.allowsSingleTouch = allowsSingleTouch;
 exports.appendCrc = appendCrc;
 exports.applyAudioModeRules = applyAudioModeRules;
 exports.applyButtonLogModeRules = applyButtonLogModeRules;
+exports.applyCalibrationRules = applyCalibrationRules;
 exports.applyDuplicateSuffix = applyDuplicateSuffix;
 exports.applyExgKnobEdits = applyExgKnobEdits;
 exports.applyExgMustBeBits = applyExgMustBeBits;
 exports.applyExgPreset = applyExgPreset;
+exports.applyExpansionPowerRule = applyExpansionPowerRule;
 exports.applyImuCalibration = applyImuCalibration;
 exports.applySensorToggle = applySensorToggle;
 exports.applyTcxoRule = applyTcxoRule;
@@ -45797,6 +46831,13 @@ exports.deleteDownloadedFromCard = deleteDownloadedFromCard;
 exports.deriveExpPower = deriveExpPower;
 exports.deriveLis2dw12AccelRate = deriveLis2dw12AccelRate;
 exports.deriveLis2dw12ConfigOnEnableChange = deriveLis2dw12ConfigOnEnableChange;
+exports.deriveLis2dw12ConfigOnLowPowerChange = deriveLis2dw12ConfigOnLowPowerChange;
+exports.deriveLsm303AccelConfigOnEnableChange = deriveLsm303AccelConfigOnEnableChange;
+exports.deriveLsm303AccelConfigOnLowPowerChange = deriveLsm303AccelConfigOnLowPowerChange;
+exports.deriveLsm303AccelConfigOnRateChange = deriveLsm303AccelConfigOnRateChange;
+exports.deriveLsm303AccelRate = deriveLsm303AccelRate;
+exports.deriveLsm303MagConfig = deriveLsm303MagConfig;
+exports.deriveLsm303MagRate = deriveLsm303MagRate;
 exports.deriveLsm6dsvAccelGyroRate = deriveLsm6dsvAccelGyroRate;
 exports.deriveLsm6dsvRateOnEnableChange = deriveLsm6dsvRateOnEnableChange;
 exports.deriveMpu9x50GyroAccelRate = deriveMpu9x50GyroAccelRate;
@@ -45884,6 +46925,7 @@ exports.hasSensorBit = hasSensorBit;
 exports.hhmmToMinutesSinceMidnight = hhmmToMinutesSinceMidnight;
 exports.if820OtaSensorSupport = if820OtaSensorSupport;
 exports.if820OtaStatusText = if820OtaStatusText;
+exports.imuFamilyOfGeneration = imuFamilyOfGeneration;
 exports.inferShimmer3Generation = inferShimmer3Generation;
 exports.inferVerisenseChargerChipFamily = inferVerisenseChargerChipFamily;
 exports.inferVerisenseLookupBankCount = inferVerisenseLookupBankCount;
@@ -46009,6 +47051,7 @@ exports.readExgField = readExgField;
 exports.readExgKnobs = readExgKnobs;
 exports.readInfoMemFieldValue = readInfoMemFieldValue;
 exports.readVerisenseOperationalFieldValue = readVerisenseOperationalFieldValue;
+exports.readWrAccelLowPower = readWrAccelLowPower;
 exports.reconnectDelayMs = reconnectDelayMs;
 exports.recordsAudioFingerprint = recordsAudioFingerprint;
 exports.recordsButtonPresses = recordsButtonPresses;
@@ -46039,6 +47082,7 @@ exports.sensorAvailability = sensorAvailability;
 exports.sensorConflicts = sensorConflicts;
 exports.sensorRuleLabel = sensorRuleLabel;
 exports.sensorRuleMask = sensorRuleMask;
+exports.sensorRuleStateFromImage = sensorRuleStateFromImage;
 exports.serializeCalibrationBlob = serializeCalibrationBlob;
 exports.setExgFieldPreserving = setExgFieldPreserving;
 exports.setVerisenseDfuModeWithRetry = setVerisenseDfuModeWithRetry;
@@ -46071,6 +47115,9 @@ exports.startAutoReconnect = startAutoReconnect;
 exports.statusPayloadBytesFor = statusPayloadBytesFor;
 exports.summariseExgBanks = summariseExgBanks;
 exports.summariseExgCalibration = summariseExgCalibration;
+exports.supportsLowBatteryAutoStop = supportsLowBatteryAutoStop;
+exports.supportsShowErrorLedsRtc = supportsShowErrorLedsRtc;
+exports.supportsShowErrorLedsSd = supportsShowErrorLedsSd;
 exports.supportsVerisenseBluetoothOff = supportsVerisenseBluetoothOff;
 exports.supportsVerisenseCalibration = supportsVerisenseCalibration;
 exports.supportsVerisenseHubPpgChannels = supportsVerisenseHubPpgChannels;
@@ -46106,6 +47153,7 @@ exports.verisenseStreamCsvKey = verisenseStreamCsvKey;
 exports.verisenseStreamCsvLayout = verisenseStreamCsvLayout;
 exports.whenIf820OtaDeviceIdle = whenIf820OtaDeviceIdle;
 exports.wiredPacketLength = wiredPacketLength;
+exports.withButtonMode = withButtonMode;
 exports.withPressRecording = withPressRecording;
 exports.withSoundLevel = withSoundLevel;
 exports.withoutPressRecording = withoutPressRecording;
