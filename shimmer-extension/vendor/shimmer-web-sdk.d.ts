@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.47";
+declare const SDK_VERSION = "0.5.48";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -11792,9 +11792,19 @@ declare function inferShimmer3Generation(ctx: InfoMemContext, expansionBoard?: {
  * calibration in use instead of the mag's, so Consensys leaves the mag block as
  * it was. The firmware stores it under the new range all the same.
  *
- * HARDWARE-VERIFY: from the Java driver and the firmware source, checked by
- * tests only. No unit has had a range changed through this rule and its dump
- * read back.
+ * Run on two units over Bluetooth Classic on 21 Dec 2026: a Shimmer3R
+ * (LogAndStream v1.01.032) with its low-noise accel, wide-range accel, gyro and
+ * alt mag ranges changed and changed back, and a new-IMU Shimmer3 (SR49-3-1,
+ * v1.01.016) with its wide-range accel and gyro ranges. Each block the rule
+ * wrote was the unit's dump record for the new range; the firmware kept it and
+ * stored it under that range. Changing back restored the original block,
+ * except the Shimmer3R's alt mag: its range-0 record was blank, so the rule
+ * wrote the default, as above. With the alt accel on and its block blank, the
+ * rule's block was kept too.
+ *
+ * HARDWARE-VERIFY: no old-IMU Shimmer3 has had a range changed through this
+ * rule, so the LSM303DLHC accel and mag blocks, including the mag case beyond
+ * the Java driver above, have run in tests only.
  */
 
 /** The calibration family of a part generation. */
@@ -13945,9 +13955,15 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      * (`ShimBt_isCmdBlockedWhileSensing`, 0x8C included), so a write during
      * streaming or SD logging comes back as a NACK.
      *
-     * HARDWARE-VERIFY: no real Shimmer3R has taken an InfoMem write over this
-     * transport yet — the command layout is the Java driver's and the firmware's,
-     * but the round trip is unconfirmed.
+     * The command layout is the Java driver's and the firmware's. Whole images in
+     * 128-byte chunks have gone through it over classic Bluetooth to a Shimmer3R
+     * (LogAndStream v1.01.032) and a Shimmer3 (v1.01.016), each read back as
+     * written apart from what the firmware corrects: byte 230, the SD-config
+     * delay flag, which it sets after the write, and an LSM6DSV rate too low for
+     * the sampling rate, which it raised (21 Dec 2026).
+     *
+     * HARDWARE-VERIFY: not yet run over BLE, nor with chunks of other sizes or
+     * starting away from a page base.
      */
     writeInfoMem(address: number, data: Uint8Array): Promise<void>;
     /** {@link writeInfoMem} on `link`, the link its operation began on. */
@@ -14353,11 +14369,15 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      * unprovisioned or corrupt header would otherwise ask the host to walk 64 kB
      * of nothing.
      *
-     * HARDWARE-VERIFY: unexercised against a real Shimmer3R. The chunked read
-     * sequence is ported from the Java driver's `readMem(GET_CALIB_DUMP_COMMAND…)`
-     * (ShimmerBluetooth.java:4450-4453) and matches the firmware handler, but the
-     * round trip is unconfirmed — which is why {@link readCalibration} still
-     * prefers the per-sensor commands for streaming calibration.
+     * The chunked read sequence is ported from the Java driver's
+     * `readMem(GET_CALIB_DUMP_COMMAND…)` (ShimmerBluetooth.java:4450-4453) and
+     * matches the firmware handler. It has run over classic Bluetooth on a
+     * Shimmer3R (LogAndStream v1.01.032, a 670-byte dump) and a Shimmer3
+     * (v1.01.016), each read many times, with every record read back as written
+     * (21 Dec 2026).
+     *
+     * HARDWARE-VERIFY: not yet run over BLE. {@link readCalibration} still prefers
+     * the per-sensor commands for streaming calibration.
      */
     readCalibDump(): Promise<{
         bytes: Uint8Array;
@@ -14389,7 +14409,13 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      *
      * Refuses while streaming; the firmware NACKs a SET while sensing.
      *
-     * HARDWARE-VERIFY: unexercised against real hardware.
+     * Run over classic Bluetooth on a Shimmer3R (LogAndStream v1.01.032) and a
+     * Shimmer3 (v1.01.016), whole dumps in 128-byte chunks followed by the update
+     * (21 Dec 2026). Each read back the same as written except byte 9, the
+     * firmware version in the dump's header, which the firmware sets to its own.
+     *
+     * HARDWARE-VERIFY: not yet run over BLE, nor with `update: false` or a dump
+     * whose declared length is not delivered.
      */
     writeCalibDump(bytes: Uint8Array, opts?: {
         update?: boolean;
@@ -15002,8 +15028,14 @@ declare class Shimmer3RClient extends BaseShimmerClient {
      * as a battery read's command had gone, in each mode, over both links: every
      * read answered and every stop ended at its ACK, in 9 to 94 ms (DEV-1700).
      *
-     * HARDWARE-VERIFY: settling an ACK owed to {@link toggleLed} has run
-     * against a scripted device only, in each CRC mode, over a byte stream.
+     * Settling an ACK owed to {@link toggleLed} has run on a Shimmer3R
+     * (LogAndStream v1.01.032) with no CRC, five times over classic Bluetooth and
+     * five over BLE: an LED toggle, a battery read and a second toggle while
+     * streaming, then a stop. Every read answered, every stop ended at its ACK,
+     * and no ACK was left owed (DEV-1700, 21 Dec 2026).
+     *
+     * HARDWARE-VERIFY: settling an ACK owed to {@link toggleLed} with a 1- or
+     * 2-byte CRC has run against a scripted device only.
      *
      * @param reply the whole message, CRC stripped, ACK prefix or not
      * @param what for the log
@@ -20650,6 +20682,16 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
      * @returns the hub application firmware version string read back after flashing
      */
     uploadHubFirmware(msbl: Uint8Array | number[], onProgress?: (pagesDone: number, totalPages: number) => void): Promise<string>;
+    /**
+     * Refuse a hub FW upload, before BEGIN erases the hub, over a byte-stream
+     * link (USB) to firmware that cannot pace it. The mid-page chunks get no
+     * reply: BLE's write response paces them, but a Web Serial write returns
+     * once the bytes are buffered, and firmware before
+     * {@link HUB_FW_UPLOAD_STREAM_MIN_FW} misframed back-to-back packets, so the
+     * upload timed out at page 1 with the hub erased (DEV-1816). A sensor that
+     * reports no firmware version is refused too.
+     */
+    private _assertHubUploadLinkSupported;
     /** Build a debug payload `[HUB_FW_UPLOAD, stage, ...stageArgs]`. */
     private _buildHubUploadPayload;
     /** Send one 8208-byte page as in-order <=64-byte chunks; await ACK_NEXT_STAGE. */
