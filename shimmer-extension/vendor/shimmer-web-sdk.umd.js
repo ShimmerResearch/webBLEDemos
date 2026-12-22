@@ -13,7 +13,7 @@
      * from it by the Bump step in cut-release.yml — the release bumps this file
      * as well as package.json, so a published bundle reports its own version.
      */
-    const SDK_VERSION = '0.5.48';
+    const SDK_VERSION = '0.5.49';
 
     /**
      * Container for a single decoded sensor frame.
@@ -392,6 +392,133 @@
     }
 
     /**
+     * Getting Windows to let go of a BLE connection that dropped as it opened
+     * (DEV-1844).
+     *
+     * A device can miss the start of a connection, which then drops within about
+     * 100 ms (HCI reason 0x3E). In Chrome on Windows, Windows opens the link again
+     * by itself a few milliseconds later, and holds it for about half a minute, or
+     * longer while the page waits on it.
+     * The page has been told that the device is disconnected, so from then on:
+     *
+     * - `gatt.connect()` resolves at once, on the link Windows holds;
+     * - `getPrimaryService()` never settles;
+     * - `gatt.disconnect()` does nothing, because the page is not "connected".
+     *
+     * So every later try hangs. The cure is to connect, which makes the page
+     * "connected", hold that for a moment, then disconnect, and give Windows time
+     * to let go.
+     *
+     * Kept by device rather than by transport, because a client makes a new
+     * transport for each try, and the DFU helpers have none.
+     *
+     * Measured on 2026-12-22 in Chrome 159 on Windows 11, with an SR61-6 asked over
+     * USB to end the link as Chrome connected, and the radio traced. Windows let go
+     * in 10 of 10, and the next try connected in 5 of 5. Without the cure it was
+     * still pending after 45 s.
+     *
+     * HARDWARE-VERIFY: not exercised on hardware through the DFU helpers, with a
+     * Shimmer3R, or after a service that was never found. Not seen, and not looked
+     * for, on another platform.
+     *
+     * Package-internal: not exported from the package.
+     */
+    /** How long Windows is given to let the link go once Chrome has: it took 3.0 to
+     * 3.5 s, each time it was timed. */
+    const LET_GO_MS = 5000;
+    /** How long the connection made to let go may take, its hold included. Where
+     * Windows holds the link it is there at once. */
+    const LET_GO_CONNECT_MS = 2000;
+    /** How long that connection is held. Disconnected within 6 ms of the link
+     * coming up, Windows kept the link in 2 of 4 tries; after this long, in none
+     * of 14. */
+    const HOLD_MS = 500;
+    /** How many connections are made to let go: such a one can drop too. */
+    const LET_GO_TRIES = 3;
+    const links = new WeakMap();
+    function linkOf(device) {
+        let link = links.get(device);
+        if (!link)
+            links.set(device, (link = { tries: 0, lettingGo: null }));
+        return link;
+    }
+    /** Whether the browser says it runs on Windows. False with no `navigator`. */
+    function onWindows() {
+        const n = globalThis.navigator;
+        return /^win/i.test(n?.userAgentData?.platform ?? n?.platform ?? '');
+    }
+    const sleep$1 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** Resolves once nothing is being let go of on `device`: at once if nothing is. */
+    function whenLetGo(device) {
+        return links.get(device)?.lettingGo ?? Promise.resolve();
+    }
+    /**
+     * Say that a try is about to connect to `device`, once {@link whenLetGo} has
+     * resolved. The function returned says whether it is still the latest, so that
+     * one given up on does not close the link of the one after it.
+     */
+    function beginTry(device) {
+        const link = linkOf(device);
+        const n = ++link.tries;
+        return () => link.tries === n;
+    }
+    /**
+     * Close a connection whose services were not found, whether it dropped or is
+     * still up, and on Windows have it let go of. Not waited for by the try that
+     * failed: the next one waits, with {@link whenLetGo}. It runs with no other try
+     * to come as well, because a device that is held cannot be found again.
+     *
+     * Not for a link that the host itself closed.
+     */
+    function letGo(device) {
+        const link = linkOf(device);
+        const gatt = device.gatt;
+        if (!gatt)
+            return;
+        if (!onWindows()) {
+            if (gatt.connected)
+                gatt.disconnect();
+            return;
+        }
+        link.lettingGo ?? (link.lettingGo = (async () => {
+            const { tries } = link;
+            // One that connects late is closed too, unless a later try has come to use it.
+            const closed = (async () => {
+                for (let n = 0; n < LET_GO_TRIES && !gatt.connected && link.tries === tries; n++) {
+                    await gatt.connect();
+                    await sleep$1(HOLD_MS);
+                }
+                if (gatt.connected && link.tries === tries)
+                    gatt.disconnect();
+            })().catch(() => { });
+            await Promise.race([closed, sleep$1(LET_GO_CONNECT_MS)]);
+            await sleep$1(LET_GO_MS);
+            link.lettingGo = null;
+        })());
+    }
+
+    /**
+     * How long a connected device's service may take to be found. It takes a second
+     * or two, or never settles at all where Windows holds a link the page knows
+     * nothing of. As long as `VerisenseBleDevice.connectWithRetry` allows a user to
+     * type a passkey, so that it cannot cut a pairing short.
+     */
+    const FIND_SERVICE_TIMEOUT_MS = 45000;
+    function newOpening() {
+        let reject;
+        const whenEnded = new Promise((_resolve, r) => (reject = r));
+        // Not always waited on: an end nobody waits for is no unhandled rejection.
+        whenEnded.catch(() => { });
+        return {
+            ended: false,
+            whenEnded,
+            end() {
+                this.ended = true;
+                reject(new Error('The transport was disconnected while it was connecting'));
+            },
+        };
+    }
+    /**
      * A {@link ShimmerTransport} over the Web Bluetooth GATT API.
      *
      * Parameterised by service / write-characteristic / notify-characteristic UUIDs
@@ -417,6 +544,11 @@
             this._notifyChar = null;
             this._rxFlowChar = null;
             this._notifyIsAcknowledged = false;
+            /** The `connect()` now running, if any. */
+            this._opening = null;
+            /** The last `connect()` left its link to be let go of: it is no longer this
+             * transport's to close. */
+            this._linkGivenUp = false;
             this._notifyCbs = new Set();
             this._flowCbs = new Set();
             this._disconnectCbs = new Set();
@@ -508,7 +640,26 @@
             if (this._debug)
                 console.log(this._logTag, ...args);
         }
+        /**
+         * Choose the device if there is none yet, connect to it and subscribe.
+         *
+         * A connection that drops before its service is found fails at once. In
+         * Chrome on Windows it is then let go of, which takes about 5 s, and the next
+         * `connect()` to the same device, through any transport, waits for that: see
+         * `heldLink.ts`. A service still not found after 45 s fails the connection
+         * too. {@link disconnect} ends a `connect()` that is running.
+         */
         async connect() {
+            const opening = (this._opening = newOpening());
+            try {
+                await this._open(opening);
+            }
+            finally {
+                if (this._opening === opening)
+                    this._opening = null;
+            }
+        }
+        async _open(opening) {
             if (!this._device) {
                 const requestOpts = this._requestDeviceOptions ?? {
                     filters: [{ services: [this._serviceUUID] }],
@@ -516,11 +667,22 @@
                 };
                 this._device = await navigator.bluetooth.requestDevice(requestOpts);
             }
+            const device = this._device;
+            await Promise.race([opening.whenEnded, whenLetGo(device)]);
+            const isLatestTry = beginTry(device);
+            this._linkGivenUp = false;
             // Register the link-drop listener before connecting so an immediate drop is
             // never missed.
-            this._device.addEventListener('gattserverdisconnected', this._onGattServerDisconnected);
-            this._server = await this._device.gatt.connect();
-            this._service = await this._server.getPrimaryService(this._serviceUUID);
+            device.addEventListener('gattserverdisconnected', this._onGattServerDisconnected);
+            const server = await device.gatt.connect();
+            if (opening.ended) {
+                // Connected after disconnect(), which had no link to close.
+                if (isLatestTry())
+                    server.disconnect();
+                return opening.whenEnded;
+            }
+            this._server = server;
+            this._service = await this._findService(device, server, opening);
             this._writeChar = await this._service.getCharacteristic(this._writeCharUUID);
             this._notifyChar = await this._resolveNotifyCharacteristic();
             await this._notifyChar.startNotifications();
@@ -540,6 +702,39 @@
                 }
             }
             this._log('connected', this._device.name ?? '(unnamed)', this._notifyIsAcknowledged ? '(acknowledged/indicate subscription)' : '(notify subscription)');
+        }
+        /** The service, or the connection failed and closed if it is not to be found. */
+        async _findService(device, server, opening) {
+            let timer;
+            let timedOut = false;
+            const timeout = new Promise((_resolve, reject) => {
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    const seconds = FIND_SERVICE_TIMEOUT_MS / 1000;
+                    reject(new Error(`The device's services were not found within ${seconds} s`));
+                }, FIND_SERVICE_TIMEOUT_MS);
+            });
+            try {
+                return await Promise.race([
+                    server.getPrimaryService(this._serviceUUID),
+                    timeout,
+                    opening.whenEnded,
+                ]);
+            }
+            catch (e) {
+                // Not after disconnect(), which closes the link itself; nor for a device
+                // on a live link that does not have the service.
+                if (!opening.ended && (timedOut || !server.connected)) {
+                    // This connection is over, and the letting go makes one of its own.
+                    device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
+                    this._linkGivenUp = true;
+                    letGo(device);
+                }
+                throw e;
+            }
+            finally {
+                clearTimeout(timer);
+            }
         }
         /**
          * Pick the device → host characteristic, preferring one that can notify.
@@ -586,6 +781,7 @@
                 new Error(`No subscribable device → host characteristic (tried ${candidates.join(', ')})`));
         }
         async disconnect() {
+            this._opening?.end();
             try {
                 if (this._notifyChar) {
                     try {
@@ -608,7 +804,7 @@
                 if (this._device) {
                     this._device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
                 }
-                if (this._device?.gatt?.connected)
+                if (!this._linkGivenUp && this._device?.gatt?.connected)
                     this._device.gatt.disconnect();
             }
             finally {
@@ -41472,6 +41668,16 @@
     // (request timeout / gatt server is disconnected / unexpected response
     // property) so it always aborts the retry loop.
     const CONNECT_CANCELLED_MESSAGE = 'Connect cancelled: disconnect requested during connect attempt.';
+    /**
+     * How long a stream's start and a write of the operational configuration wait
+     * for their ACK. The firmware queues it behind the sensors' start (main.c runs
+     * TASK_CONFIG_OPER_PARSE and TASK_CONFIG_OPER_WRITE before TASK_SEND_RESPONSE),
+     * so it comes only once they are up. On a Pulse+ (SR68-10, v2.02.000), whose
+     * algorithm hub takes most of it, that was 2.7 s, 3.1 s with its IMU on as
+     * well, and 3.8 s after a session of the firmware's own PPG (DEV-1784). Every
+     * other request keeps the usual 3 s.
+     */
+    const SENSORS_START_TIMEOUT_MS = 10000;
     /** A NUL-padded ASCII field of a .msbl header, up to its first NUL, with any
      * unprintable byte shown as `\xNN` so a wrong file reads clearly in an error. */
     function msblAscii(img, off, len) {
@@ -41545,6 +41751,9 @@
             this.rx = null;
             this.port = null;
             this._suppressDisconnectedEvent = false;
+            // The transport is still opening its link: a drop now fails connect(), which
+            // is what reports it.
+            this._transportOpening = false;
             // Protocol state
             this._mode = 'idle';
             this._rxStreamBuf = new Uint8Array(0);
@@ -41724,11 +41933,18 @@
             const kind = this._transportKind === 'serial' ? 'serial' : 'ble';
             this._mode = 'idle';
             // A running test report or throughput test ends with the link. A pending
-            // request is left to time out: connectWithRetry() retries on that.
+            // request is left to time out: connectWithRetry() retries on that. Not one
+            // that waits for the sensors: for its longer wait it would refuse every
+            // other request, the next connection's among them.
             this._endCapture?.(reason ?? new Error('Disconnected'), true);
+            if (this._pending?.endsWithLink)
+                this._rejectPending(reason ?? new Error('Disconnected'));
             this._transportKind = null;
-            if (this._suppressDisconnectedEvent) {
-                // Application-initiated teardown is not a fault for either channel.
+            if (this._suppressDisconnectedEvent || this._transportOpening) {
+                // Application-initiated teardown is not a fault for either channel. Nor
+                // is a link lost before it opened: no `connected` was emitted for it, and
+                // a host that dropped the client on `disconnected` would miss the link
+                // that connectWithRetry() then opens (DEV-1844).
                 this._suppressDisconnectNotification();
                 return;
             }
@@ -41786,7 +42002,13 @@
             this._unwireTransport();
             const transport = opts.transport ?? this._injectedTransport ?? this._makeWebBleTransport(opts);
             this._wireTransport(transport);
-            await transport.connect();
+            this._transportOpening = true;
+            try {
+                await transport.connect();
+            }
+            finally {
+                this._transportOpening = false;
+            }
             this._mirrorTransportHandles();
             /* The name the link reported, and no invented one where it reported none:
              * `Connected: Verisense` read as the name from the chooser and was a
@@ -41873,7 +42095,9 @@
                     }
                     const msg = e instanceof Error ? e.message : String(e);
                     const isRequestTimeout = /request timeout/i.test(msg);
-                    const isGattDisconnected = /gatt server is disconnected/i.test(msg);
+                    // The second is WebBluetoothTransport giving up on a link that is up but
+                    // whose services are never found; it has closed the link.
+                    const isGattDisconnected = /gatt server is disconnected|services were not found within/i.test(msg);
                     const isUnexpectedResponseProperty = retryOnUnexpectedProperty && /Unexpected response property/i.test(msg);
                     const shouldRetry = (isRequestTimeout || isGattDisconnected || isUnexpectedResponseProperty) &&
                         attempt < clampedMaxRetries;
@@ -42245,7 +42469,7 @@
                 this._mode = 'idle';
             pending.reject(err);
         }
-        async _requestByCommand(command, property, payloadBytes = [], timeoutMs = 3000, acceptedCommands, acceptedProperties) {
+        async _requestByCommand(command, property, payloadBytes = [], timeoutMs = 3000, acceptedCommands, acceptedProperties, endsWithLink = false) {
             if (this._pending)
                 throw new Error('A request is already pending');
             // Before anything changes: a refused request must leave the stream, sync or
@@ -42273,6 +42497,7 @@
                     expectedProperty: property,
                     acceptedCommands: accepted,
                     acceptedProperties,
+                    endsWithLink,
                     resolve: (resp) => {
                         settle();
                         resolve(resp);
@@ -42307,6 +42532,11 @@
         }
         async writeProperty(property, payloadBytes = [], timeoutMs = 3000) {
             return this._requestByCommand(ASM_COMMAND.WRITE, property, payloadBytes, timeoutMs);
+        }
+        /** A write whose ACK the firmware sends once the sensors are up
+         * ({@link SENSORS_START_TIMEOUT_MS}). It ends with the link if that goes first. */
+        async _writeAndAwaitSensors(property, payloadBytes) {
+            await this._requestByCommand(ASM_COMMAND.WRITE, property, payloadBytes, SENSORS_START_TIMEOUT_MS, undefined, undefined, true);
         }
         async request(opcode, payloadBytes = [], timeoutMs = 3000) {
             const { command, property } = parseHeader(opcode & 0xff);
@@ -42377,7 +42607,7 @@
             if (!isVerisenseBluetoothEnabled(corrected)) {
                 enforceVerisenseBluetoothOffFirmwareGuard(corrected, await this._reportedFirmwareVersion());
             }
-            await this.writeProperty(ASM_PROPERTY.OPERATIONAL_CONFIGURATION, corrected);
+            await this._writeAndAwaitSensors(ASM_PROPERTY.OPERATIONAL_CONFIGURATION, corrected);
         }
         async writeTime(rtc7) {
             const payload = normalizeBytePayload(rtc7 instanceof Uint8Array ? rtc7 : new Uint8Array(rtc7));
@@ -43473,7 +43703,9 @@
             return finish('timeout');
         }
         async setStreamingMode(enabled) {
-            await this.writeProperty(ASM_PROPERTY.STREAM_MODE, [enabled ? STREAM_MODE.ENABLE : STREAM_MODE.DISABLE], 3000);
+            await this._writeAndAwaitSensors(ASM_PROPERTY.STREAM_MODE, [
+                enabled ? STREAM_MODE.ENABLE : STREAM_MODE.DISABLE,
+            ]);
         }
         async disconnectRequest() {
             try {
@@ -44090,6 +44322,16 @@
      * errors (wrong image, version too low, ...) never match.
      */
     const VERISENSE_DFU_TRANSIENT_ERROR_REGEX = /unreachable|networkerror|gatt server|disconnected|no longer in range|connection|unknown reason|notsupportederror/i;
+    /**
+     * Whether a DFU library call failed because the link dropped before its
+     * services were found. The error alone cannot say: the library gives every
+     * failed lookup as "Unable to find DFU service", which on a link that is still
+     * up means what it says.
+     */
+    function droppedAsItOpened(device, error) {
+        return (/unable to find dfu service|cannot retrieve services/i.test(String(error)) &&
+            device.gatt?.connected === false);
+    }
     /** Total attempts (first try + retries) for the DFU connection-retry helpers. */
     const VERISENSE_DFU_CONNECT_ATTEMPTS = 3;
     /** Delay between DFU connection retries, letting the device finish rebooting. */
@@ -44275,19 +44517,25 @@
      * `SecureDfu.update()` with retries on connection-level errors. Combined
      * (SoftDevice+bootloader+application) packages transfer in two parts with a
      * device reset in between; the reconnect for part 2 can fail while the device
-     * is still rebooting, so transient errors retry after a settle delay. DFU
-     * protocol errors are not retried.
+     * is still rebooting, so transient errors retry after a settle delay. So does
+     * a link that dropped before its services were found, once Windows has let go
+     * of it (DEV-1844). DFU protocol errors are not retried.
      */
     async function updateVerisenseDfuImageWithRetry(dfu, device, image, options = {}) {
         const totalAttempts = normalizeAttempts(options.attempts);
         const retryDelayMs = options.retryDelayMs ?? VERISENSE_DFU_RETRY_DELAY_MS;
         for (let attemptsRemaining = totalAttempts;; attemptsRemaining--) {
             try {
+                await whenLetGo(device);
+                beginTry(device);
                 await dfu.update(device, image.initData, image.imageData);
                 return;
             }
             catch (error) {
-                const transient = VERISENSE_DFU_TRANSIENT_ERROR_REGEX.test(String(error));
+                const dropped = droppedAsItOpened(device, error);
+                if (dropped)
+                    letGo(device);
+                const transient = dropped || VERISENSE_DFU_TRANSIENT_ERROR_REGEX.test(String(error));
                 if (attemptsRemaining <= 1 || !transient)
                     throw error;
                 const attemptLabel = verisenseDfuAttemptLabel(attemptsRemaining, totalAttempts);
@@ -44304,9 +44552,11 @@
      * fails with "GATT operation failed for unknown reason", typically on the
      * first GATT operation after a connect that follows a disconnect. Before each
      * retry the GATT connection is fully torn down so the next attempt starts
-     * from a clean link. Protocol errors (e.g. "Unsupported device") are not
-     * retried. Resolves like setDfuMode: the device when it is already in
-     * bootloader mode, or null after the buttonless reboot command has been sent.
+     * from a clean link. In Chrome on Windows, a link that dropped before its
+     * services were found is let go of first, which takes about 5 s (DEV-1844).
+     * Protocol errors (e.g. "Unsupported device") are not retried. Resolves like
+     * setDfuMode: the device when it is already in bootloader mode, or null after
+     * the buttonless reboot command has been sent.
      */
     async function setVerisenseDfuModeWithRetry(dfu, device, options = {}) {
         const totalAttempts = normalizeAttempts(options.attempts);
@@ -44314,18 +44564,24 @@
         const timeoutMs = options.setDfuModeTimeoutMs ?? VERISENSE_DFU_SET_MODE_TIMEOUT_MS;
         for (let attemptsRemaining = totalAttempts;; attemptsRemaining--) {
             try {
+                await whenLetGo(device);
+                beginTry(device);
                 const result = await promiseWithTimeout(dfu.setDfuMode(device), timeoutMs, 'Enter DFU mode');
                 return result ?? null;
             }
             catch (error) {
-                const transient = VERISENSE_DFU_TRANSIENT_ERROR_REGEX.test(String(error));
+                const dropped = droppedAsItOpened(device, error);
+                if (dropped)
+                    letGo(device);
+                const transient = dropped || VERISENSE_DFU_TRANSIENT_ERROR_REGEX.test(String(error));
                 if (attemptsRemaining <= 1 || !transient)
                     throw error;
                 const attemptLabel = verisenseDfuAttemptLabel(attemptsRemaining, totalAttempts);
                 options.onRetry?.({ stage: 'set-dfu-mode', attemptsRemaining, attemptLabel, error });
                 options.onStatus?.(`Connection hiccup - retrying (${attemptLabel})...`);
-                // Full connection-state reset so the retry starts from a clean link.
-                if (device.gatt?.connected) {
+                // Full connection-state reset so the retry starts from a clean link. One
+                // that dropped is being let go of already.
+                if (!dropped && device.gatt?.connected) {
                     device.gatt.disconnect();
                 }
                 await delay(retryDelayMs);

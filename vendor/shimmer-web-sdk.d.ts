@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.48";
+declare const SDK_VERSION = "0.5.49";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -577,6 +577,11 @@ declare class WebBluetoothTransport implements ShimmerTransport {
     private _notifyChar;
     private _rxFlowChar;
     private _notifyIsAcknowledged;
+    /** The `connect()` now running, if any. */
+    private _opening;
+    /** The last `connect()` left its link to be let go of: it is no longer this
+     * transport's to close. */
+    private _linkGivenUp;
     private readonly _notifyCbs;
     private readonly _flowCbs;
     private readonly _disconnectCbs;
@@ -600,7 +605,19 @@ declare class WebBluetoothTransport implements ShimmerTransport {
     get notifyIsAcknowledged(): boolean;
     get deviceName(): string | undefined;
     private _log;
+    /**
+     * Choose the device if there is none yet, connect to it and subscribe.
+     *
+     * A connection that drops before its service is found fails at once. In
+     * Chrome on Windows it is then let go of, which takes about 5 s, and the next
+     * `connect()` to the same device, through any transport, waits for that: see
+     * `heldLink.ts`. A service still not found after 45 s fails the connection
+     * too. {@link disconnect} ends a `connect()` that is running.
+     */
     connect(): Promise<void>;
+    private _open;
+    /** The service, or the connection failed and closed if it is not to be found. */
+    private _findService;
     /**
      * Pick the device → host characteristic, preferring one that can notify.
      *
@@ -20442,6 +20459,7 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
     rx: BluetoothRemoteGATTCharacteristic | null;
     port: SerialPort | null;
     private _suppressDisconnectedEvent;
+    private _transportOpening;
     private _mode;
     private _rxStreamBuf;
     private _pending;
@@ -20540,6 +20558,9 @@ declare class VerisenseBleDevice extends BaseShimmerClient {
     private _requestByCommand;
     readProperty(property: AsmProperty, timeoutMs?: number): Promise<VerisenseCommandResponse>;
     writeProperty(property: AsmProperty, payloadBytes?: number[] | Uint8Array, timeoutMs?: number): Promise<VerisenseCommandResponse>;
+    /** A write whose ACK the firmware sends once the sensors are up
+     * ({@link SENSORS_START_TIMEOUT_MS}). It ends with the link if that goes first. */
+    private _writeAndAwaitSensors;
     request(opcode: number, payloadBytes?: number[] | Uint8Array, timeoutMs?: number): Promise<{
         payload: Uint8Array;
     }>;
@@ -21096,8 +21117,9 @@ interface VerisenseDfuFlowOptions {
  * `SecureDfu.update()` with retries on connection-level errors. Combined
  * (SoftDevice+bootloader+application) packages transfer in two parts with a
  * device reset in between; the reconnect for part 2 can fail while the device
- * is still rebooting, so transient errors retry after a settle delay. DFU
- * protocol errors are not retried.
+ * is still rebooting, so transient errors retry after a settle delay. So does
+ * a link that dropped before its services were found, once Windows has let go
+ * of it (DEV-1844). DFU protocol errors are not retried.
  */
 declare function updateVerisenseDfuImageWithRetry(dfu: SecureDfuLike, device: BluetoothDevice, image: VerisenseDfuImage, options?: VerisenseDfuFlowOptions): Promise<void>;
 /**
@@ -21107,9 +21129,11 @@ declare function updateVerisenseDfuImageWithRetry(dfu: SecureDfuLike, device: Bl
  * fails with "GATT operation failed for unknown reason", typically on the
  * first GATT operation after a connect that follows a disconnect. Before each
  * retry the GATT connection is fully torn down so the next attempt starts
- * from a clean link. Protocol errors (e.g. "Unsupported device") are not
- * retried. Resolves like setDfuMode: the device when it is already in
- * bootloader mode, or null after the buttonless reboot command has been sent.
+ * from a clean link. In Chrome on Windows, a link that dropped before its
+ * services were found is let go of first, which takes about 5 s (DEV-1844).
+ * Protocol errors (e.g. "Unsupported device") are not retried. Resolves like
+ * setDfuMode: the device when it is already in bootloader mode, or null after
+ * the buttonless reboot command has been sent.
  */
 declare function setVerisenseDfuModeWithRetry(dfu: SecureDfuLike, device: BluetoothDevice, options?: VerisenseDfuFlowOptions): Promise<BluetoothDevice | null>;
 /**
