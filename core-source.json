@@ -1,0 +1,182 @@
+{
+  "sourceMode": "local-repo",
+  "repository": "shimmer-host-core",
+  "build": "cargo build --release --target wasm32-unknown-unknown; then in bindings/typescript: npm install; npm run build. sync-core.ps1 -Build does both.",
+  "copied": "bindings/typescript/dist/*.js and the core .wasm to vendor-core/logandstream/; conformance/traces/shimmer3r_session.trace to vendor-core/traces/",
+  "commit": "bee0a432e3aed84f3e53815354a85910b0f6d1b9",
+  "branch": "main",
+  "dirty": false,
+  "rustToolchain": "1.99.0",
+  "files": [
+    {
+      "path": "logandstream/ble.js",
+      "bytes": 6300,
+      "sha256": "2578586bf39262d33efda79e88c45124352826fc79b3ed33e2c297481477f7d8"
+    },
+    {
+      "path": "logandstream/capture.js",
+      "bytes": 75787,
+      "sha256": "86bc9d674f4c547f595f2b8570e43a723d15d86a0f973e4cdcc8cf4b2f5d2240"
+    },
+    {
+      "path": "logandstream/configuration.js",
+      "bytes": 12654,
+      "sha256": "1fd190dc301fe40c93db74b090c3fec150ca1387f7ad44b82827c4dd92a463d0"
+    },
+    {
+      "path": "logandstream/core.js",
+      "bytes": 4380,
+      "sha256": "ca2bba547d2b952520729472ff657813f48eb0ff41da212ef04c4a3aaf627a52"
+    },
+    {
+      "path": "logandstream/dock.js",
+      "bytes": 18287,
+      "sha256": "2f5805b4a2553a0c300fb58b73db14af29417c1eae409f5f2fc635e4eadca617"
+    },
+    {
+      "path": "logandstream/dockSession.js",
+      "bytes": 21394,
+      "sha256": "d7c274931f6adcf4a11cb5638504d11d1b14b2b3773ba6821d4e01bb5c6e0a02"
+    },
+    {
+      "path": "logandstream/factoryTestReport.js",
+      "bytes": 2074,
+      "sha256": "82792c195b866dc25bc1ef80c5b2dec9b6ebcc32e42282d1ce16c370f3fb9ae0"
+    },
+    {
+      "path": "logandstream/fileRecords.js",
+      "bytes": 1141,
+      "sha256": "58a6b2b09b8f1d9508629da458635b1a73da6ecdb9ff73b6441e296654b962b0"
+    },
+    {
+      "path": "logandstream/gatt.js",
+      "bytes": 15024,
+      "sha256": "0dcac9092e822302b612c262d803e9f9a227b7c35b8ada70826ede7107e9bf75"
+    },
+    {
+      "path": "logandstream/if820Update.js",
+      "bytes": 5395,
+      "sha256": "292a95155b12512c8b7cdde7fbd6ce11d3265ebc7045296040e37d8f70c6ff47"
+    },
+    {
+      "path": "logandstream/index.js",
+      "bytes": 5808,
+      "sha256": "c6b20ba5309a19fc60995caf01b13f6a0411118e7098e71382ed80032d9be41c"
+    },
+    {
+      "path": "logandstream/library.js",
+      "bytes": 20252,
+      "sha256": "b4ae1191c0d22c38f72f3e1bbc3b6373b9df0607d4d782325ef4a4c2a7092f2a"
+    },
+    {
+      "path": "logandstream/link.js",
+      "bytes": 3471,
+      "sha256": "10fa172eb968aca5ed2a79323d45faa5fcc7b19479487479fb784b8027f2b30b"
+    },
+    {
+      "path": "logandstream/linkTap.js",
+      "bytes": 5287,
+      "sha256": "ab589872a48a066a9097cfc78564e308f688f4855099b721dbab5cee3a096d2b"
+    },
+    {
+      "path": "logandstream/protocol.js",
+      "bytes": 52365,
+      "sha256": "6dad8d8a8c2c8d2b27c8c348587acc5939dc455e4c125e3a72065cd7f3ae9149"
+    },
+    {
+      "path": "logandstream/reconnect.js",
+      "bytes": 8201,
+      "sha256": "9ce2c083149db728bf4246578665abd5da9b756c0767a2c669b117a9915eb207"
+    },
+    {
+      "path": "logandstream/reconnectingSession.js",
+      "bytes": 13441,
+      "sha256": "b4005a02546526b8e1211689899723c023c85a9742ed0f101687ea23a5e350e9"
+    },
+    {
+      "path": "logandstream/sdDataFile.js",
+      "bytes": 7008,
+      "sha256": "af0dd5cda3336cb2e096b3107bb16e15283de8c501dde36ddd92949f1371bf1d"
+    },
+    {
+      "path": "logandstream/sdSession.js",
+      "bytes": 7212,
+      "sha256": "31b2ab06361c557994609185dee13c16ae3fb50fc6f7885dd4f825766a18e63a"
+    },
+    {
+      "path": "logandstream/serial.js",
+      "bytes": 10348,
+      "sha256": "fb21bfe3df4a607d9462647de44df42ea939efe263f382988138bf5a581ce32c"
+    },
+    {
+      "path": "logandstream/session.js",
+      "bytes": 42570,
+      "sha256": "367b19738eef088c3461290b6ae06fde6b3949e85eed4e9237908c95b9acb1d6"
+    },
+    {
+      "path": "logandstream/smartDock.js",
+      "bytes": 7629,
+      "sha256": "f857ce541243b1ef600f0fb123f0c130e81a3a43936bcc069c4345f9083cf7f0"
+    },
+    {
+      "path": "logandstream/smartDockSession.js",
+      "bytes": 8049,
+      "sha256": "69e352cb6a83bfc875ac9e3c70acef8ac3b13010b49b6edcb86f09bf1768c5f5"
+    },
+    {
+      "path": "logandstream/traceSensor.js",
+      "bytes": 15707,
+      "sha256": "a5c6a90ae98dc5f10af0b68a77485f483993ab4cfbeb2c2b812d54abfdb6007e"
+    },
+    {
+      "path": "logandstream/types.js",
+      "bytes": 17770,
+      "sha256": "4ead318cfba4ec3db18a369bfb6b6f443e25fc859c31c2a92a1627fa05b9d10c"
+    },
+    {
+      "path": "logandstream/verisense.js",
+      "bytes": 22155,
+      "sha256": "749e9c0a628acf69550c8a96e1749405d74aa8957d4afc6178e24376e3160b54"
+    },
+    {
+      "path": "logandstream/verisenseCalibration.js",
+      "bytes": 4211,
+      "sha256": "6a07430c2de42590425cef00ef75aadfc8cba91c66037d554da2db706f810a4b"
+    },
+    {
+      "path": "logandstream/verisenseDfu.js",
+      "bytes": 8257,
+      "sha256": "901a4cd34dc7980b24c041a3a0ad8352fd36778c132c167ac66a2bb0db94af7d"
+    },
+    {
+      "path": "logandstream/verisenseSession.js",
+      "bytes": 18750,
+      "sha256": "72ccf9e6ac41590b6b20c8d0367d9a65024e70f27856ab6c1cff2e0412675705"
+    },
+    {
+      "path": "logandstream/verisenseUtilities.js",
+      "bytes": 8733,
+      "sha256": "00291c7477bd2d3db895d8ab24ee7dbe8be1a673a2d5d78635a3ab8c5c74daab"
+    },
+    {
+      "path": "logandstream/wasm.js",
+      "bytes": 81194,
+      "sha256": "11439d8d6bab86b2d26474dce1c8b7355eded1cdffc4fede8532875351fcf35a"
+    },
+    {
+      "path": "logandstream/web.js",
+      "bytes": 1114,
+      "sha256": "4662d9cd671848136b97f6c3c073a19381230a53a3c945fb400ed7665d5ff6b7"
+    },
+    {
+      "path": "logandstream/shimmer_logandstream.wasm",
+      "bytes": 1298565,
+      "sha256": "af86a04b13fac3e81284753f4508ad51c02a68b3c69fcaa120651768f24c2b67"
+    },
+    {
+      "path": "traces/shimmer3r_session.trace",
+      "bytes": 323102,
+      "sha256": "8b27c1c6365b101e600f0a5a7f1fb4df3a4dcf4b2be1baf0da0edbe60b95371b"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import { Shimmer3RClient, SensorBitmapShimmer3 } from "./vendor/shimmer-web-sdk.esm.js";
+import { CoreShimmer } from "./core-link.js";
 import { signIn, signOut, getAuth, getSignInDefaults, uploadSession, csvText, DEFAULT_API_BASE } from "./cloudsync.js";
 import { WebcamAnalysis } from "./webcam.js";
 
@@ -59,7 +59,7 @@ const chartConfig = (color) => ({
 const gsrChart = new Chart(gsrCtx, chartConfig('#4FC3F7'));
 const ppgChart = new Chart(ppgCtx, chartConfig('#FF6B6B'));
 
-const shimmer = new Shimmer3RClient({ debug: false });
+const shimmer = new CoreShimmer();
 
 // ===== State =====
 let isStreaming = false; // device is streaming (live preview) — on from connect to disconnect
@@ -813,7 +813,7 @@ function handlePageClick() {
 
 // ===== Connect / Disconnect =====
 scanBtn.onclick = async () => {
-  const connected = shimmer.device?.gatt?.connected;
+  const connected = shimmer.connected;
   if (connected) {
     // Disconnect WITHOUT re-opening the pairing chooser.
     intentionalDisconnect = true;
@@ -833,18 +833,15 @@ scanBtn.onclick = async () => {
     await shimmer.connect();
     intentionalDisconnect = false;
 
-    if (shimmer.device?.name) deviceNameLabel.textContent = shimmer.device.name;
-    shimmer.device?.addEventListener('gattserverdisconnected', onUnexpectedDisconnect);
+    if (shimmer.name) deviceNameLabel.textContent = shimmer.name;
+    shimmer.onDisconnect = onUnexpectedDisconnect;
 
     // Read the device MAC now — while the device is quiet, before any DATA frames.
     // Doing it here (not at cloud-upload time) keeps all BLE command traffic on
     // connect, so upload issues no commands to a streaming/finished device.
-    try {
-      deviceMac = await shimmer.getMacAddress();
-    } catch (macErr) {
-      deviceMac = null;
-      console.warn("Could not read device MAC:", macErr.message);
-    }
+    // (The binding reads it in the connect handshake, so it is known by now.)
+    deviceMac = shimmer.macAddress;
+    if (!deviceMac) console.warn("Could not read device MAC");
 
     // live preview begins immediately; logging waits for the record button
     await startStreaming();
@@ -854,6 +851,8 @@ scanBtn.onclick = async () => {
     scanBtn.textContent = "Disconnect";
     streamBtn.disabled = false;
   } catch (err) {
+    // A connect that went through before the streaming failed must not leave the link open.
+    await shimmer.disconnect().catch(() => {});
     setConn('error', 'Connection failed');
     deviceStatusText.textContent = "Not Connected";
     scanBtn.textContent = "Connect";
@@ -889,13 +888,10 @@ async function startStreaming() {
   deviceAccumTicks = 0;
   lastFrameWallMs = null;
 
-  await shimmer.setSamplingRate(128);
-  await shimmer.setInternalExpPower(1);
-  await shimmer.setGSRRange(4); // auto range
-  // GSR (0x04) + PPG/INT_A1 (0x100)
-  await shimmer.setSensors(SensorBitmapShimmer3.SENSOR_GSR | SensorBitmapShimmer3.SENSOR_INT_A1);
-  await shimmer.startStreaming();
+  // 128 Hz, GSR (auto range) + the PPG on the internal ADC A1, expansion power on: one write.
+  await shimmer.configure();
   shimmer.onStreamFrame = onFrame;
+  await shimmer.startStreaming();
   isStreaming = true;
 }
 
@@ -973,7 +969,7 @@ function stopRecording() {
   toHost({ type: 'EXIT_IMMERSIVE' });
   immersiveActive = false;
   setMinimized(false);
-  if (shimmer.device?.gatt?.connected) setConn('online', 'Online');
+  if (shimmer.connected) setConn('online', 'Online');
   manageInterval();
 }
 
@@ -987,16 +983,15 @@ streamBtn.onclick = () => {
 function onFrame(oc) {
   if (!isStreaming) return;
 
-  const gsr = oc.get('GSR', 'cal')?.value;
+  const gsr = oc.gsr;
   if (gsr === undefined || gsr === null) return;
 
-  const ppg = oc.get('PPG', 'raw')?.value;
+  const ppg = oc.ppg;
 
   // Advance the device clock every frame (preview + recording) so u24 rollover
   // tracking stays continuous. Timestamp from the device, not wall-clock, so a
   // processing stall places samples at their true time rather than as a false gap.
-  const tsField = oc.get('TIMESTAMP', 'raw');
-  const ts = tsField ? tsField.value : null;
+  const ts = oc.timestamp ?? null;
   let dTicks = 0;
   let sampleMs;
   if (ts != null) {
@@ -1101,7 +1096,7 @@ async function buildReport(t0ms) {
   const titles = [...new Set(csvRows.map(r => r.videoTitle).filter(t => t && t !== "Waiting for media…" && t !== "Unknown"))];
   const payload = {
     exportedAt: new Date().toISOString(),
-    device: shimmer.device?.name || null,
+    device: shimmer.name || null,
     titles,
     t: csvRows.map(r => round3((r.tMs - t0ms) / 1000)),
     gsr: csvRows.map(r => (typeof r.gsr === "number" ? round3(r.gsr) : null)),
