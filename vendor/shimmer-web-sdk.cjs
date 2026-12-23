@@ -9,7 +9,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-const SDK_VERSION = '0.5.49';
+const SDK_VERSION = '0.5.49+5f3aac0';
 
 /**
  * Container for a single decoded sensor frame.
@@ -389,7 +389,7 @@ function isUniformByteArray(bytes, value) {
 
 /**
  * Getting Windows to let go of a BLE connection that dropped as it opened
- * (DEV-1844).
+ * (DEV-1844), or once it was up (DEV-1848).
  *
  * A device can miss the start of a connection, which then drops within about
  * 100 ms (HCI reason 0x3E). In Chrome on Windows, Windows opens the link again
@@ -405,6 +405,11 @@ function isUniformByteArray(bytes, value) {
  * "connected", hold that for a moment, then disconnect, and give Windows time
  * to let go.
  *
+ * A link that had been up can be held in the same way when it drops, but mostly
+ * is not, and letting go costs over 5 s. So the next connection says which it
+ * is: one that is there at once is Windows' own, and its services are given a
+ * short time to be found before it is let go of. See {@link connectGatt}.
+ *
  * Kept by device rather than by transport, because a client makes a new
  * transport for each try, and the DFU helpers have none.
  *
@@ -413,9 +418,13 @@ function isUniformByteArray(bytes, value) {
  * in 10 of 10, and the next try connected in 5 of 5. Without the cure it was
  * still pending after 45 s.
  *
- * HARDWARE-VERIFY: not exercised on hardware through the DFU helpers, with a
- * Shimmer3R, or after a service that was never found. Not seen, and not looked
- * for, on another platform.
+ * Its live link was then dropped 80 times. Windows held it 11 times, and it was
+ * let go of each time: back in 11.5 to 12.5 s, or 17.4 s once where the next
+ * connection dropped as it opened. The others took 3.4 to 4.4 s, or 9.5 s where
+ * that happened. No good link was cut short.
+ *
+ * HARDWARE-VERIFY: not exercised on hardware through the DFU helpers, or with a
+ * Shimmer3R. Not seen, and not looked for, on another platform.
  *
  * Package-internal: not exported from the package.
  */
@@ -431,11 +440,16 @@ const LET_GO_CONNECT_MS = 2000;
 const HOLD_MS = 500;
 /** How many connections are made to let go: such a one can drop too. */
 const LET_GO_TRIES = 3;
+/** A connection made in less than this was up already. After a drop, a held one
+ * took 0 to 2 ms, 14 times, and one that Chrome had to open took 77 ms or more,
+ * 123 times. Within about 0.2 s of the drop, a held one can still be coming up,
+ * and is not told apart: `startAutoReconnect` waits longer than that. */
+const AT_ONCE_MS = 30;
 const links = new WeakMap();
 function linkOf(device) {
     let link = links.get(device);
     if (!link)
-        links.set(device, (link = { tries: 0, lettingGo: null }));
+        links.set(device, (link = { tries: 0, lettingGo: null, dropped: false }));
     return link;
 }
 /** Whether the browser says it runs on Windows. False with no `navigator`. */
@@ -458,6 +472,27 @@ function beginTry(device) {
     const n = ++link.tries;
     return () => link.tries === n;
 }
+/** Say that a link to `device` which was up has dropped, the host not having closed it. */
+function linkDropped(device) {
+    linkOf(device).dropped = true;
+}
+/** Say that the services of a new connection to `device` were found. */
+function linkGood(device) {
+    linkOf(device).dropped = false;
+}
+/**
+ * Connect to `device`, and say whether the link looks like one that Windows
+ * opened by itself after the last one dropped. Such a link can be good, so it is
+ * only a reason to look for its services for less time.
+ */
+async function connectGatt(device) {
+    const gatt = device.gatt;
+    // Where the page is connected already, connect() is at once on any link.
+    const suspect = onWindows() && linkOf(device).dropped && !gatt.connected;
+    const asked = Date.now();
+    const server = await gatt.connect();
+    return { server, maybeHeld: suspect && Date.now() - asked < AT_ONCE_MS };
+}
 /**
  * Close a connection whose services were not found, whether it dropped or is
  * still up, and on Windows have it let go of. Not waited for by the try that
@@ -469,6 +504,8 @@ function beginTry(device) {
 function letGo(device) {
     const link = linkOf(device);
     const gatt = device.gatt;
+    // The next connection is not cut short again, whatever comes of this.
+    link.dropped = false;
     if (!gatt)
         return;
     if (!onWindows()) {
@@ -500,6 +537,13 @@ function letGo(device) {
  * type a passkey, so that it cannot cut a pairing short.
  */
 const FIND_SERVICE_TIMEOUT_MS = 45000;
+/**
+ * The same, on a connection that looks like one Windows holds after a drop
+ * (DEV-1848). On a good link after a drop they took 0.5 to 0.71 s, 117 times. If
+ * such a link is good after all but slower than this, the next one has the full
+ * time.
+ */
+const FIND_SERVICE_IF_HELD_TIMEOUT_MS = 3000;
 function newOpening() {
     let reject;
     const whenEnded = new Promise((_resolve, r) => (reject = r));
@@ -580,6 +624,14 @@ class WebBluetoothTransport {
             }
         };
         this._onGattServerDisconnected = () => {
+            // This link is over. The browser reports every drop of the device here, and
+            // those to come are of other connections. connect() listens again. While one
+            // is running and has not found the service, `_findService` sees to it.
+            if (this._device && (this._service || !this._opening)) {
+                if (this._service)
+                    linkDropped(this._device);
+                this._device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
+            }
             for (const cb of this._disconnectCbs) {
                 try {
                     cb();
@@ -643,7 +695,9 @@ class WebBluetoothTransport {
      * Chrome on Windows it is then let go of, which takes about 5 s, and the next
      * `connect()` to the same device, through any transport, waits for that: see
      * `heldLink.ts`. A service still not found after 45 s fails the connection
-     * too. {@link disconnect} ends a `connect()` that is running.
+     * too, and is let go of in the same way. After a link that was up drops, that
+     * is 3 s for a connection that Windows looks to be holding.
+     * {@link disconnect} ends a `connect()` that is running.
      */
     async connect() {
         const opening = (this._opening = newOpening());
@@ -667,10 +721,18 @@ class WebBluetoothTransport {
         await Promise.race([opening.whenEnded, whenLetGo(device)]);
         const isLatestTry = beginTry(device);
         this._linkGivenUp = false;
+        this._service = null;
         // Register the link-drop listener before connecting so an immediate drop is
         // never missed.
         device.addEventListener('gattserverdisconnected', this._onGattServerDisconnected);
-        const server = await device.gatt.connect();
+        const { server, maybeHeld } = await connectGatt(device).catch((e) => {
+            // Refused, so any drop from now on is another connection's. Not where a
+            // later connect() of this transport is listening.
+            if (this._opening === opening) {
+                device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
+            }
+            throw e;
+        });
         if (opening.ended) {
             // Connected after disconnect(), which had no link to close.
             if (isLatestTry())
@@ -678,7 +740,8 @@ class WebBluetoothTransport {
             return opening.whenEnded;
         }
         this._server = server;
-        this._service = await this._findService(device, server, opening);
+        this._service = await this._findService(device, server, opening, maybeHeld ? FIND_SERVICE_IF_HELD_TIMEOUT_MS : FIND_SERVICE_TIMEOUT_MS);
+        linkGood(device);
         this._writeChar = await this._service.getCharacteristic(this._writeCharUUID);
         this._notifyChar = await this._resolveNotifyCharacteristic();
         await this._notifyChar.startNotifications();
@@ -700,15 +763,14 @@ class WebBluetoothTransport {
         this._log('connected', this._device.name ?? '(unnamed)', this._notifyIsAcknowledged ? '(acknowledged/indicate subscription)' : '(notify subscription)');
     }
     /** The service, or the connection failed and closed if it is not to be found. */
-    async _findService(device, server, opening) {
+    async _findService(device, server, opening, timeoutMs) {
         let timer;
         let timedOut = false;
         const timeout = new Promise((_resolve, reject) => {
             timer = setTimeout(() => {
                 timedOut = true;
-                const seconds = FIND_SERVICE_TIMEOUT_MS / 1000;
-                reject(new Error(`The device's services were not found within ${seconds} s`));
-            }, FIND_SERVICE_TIMEOUT_MS);
+                reject(new Error(`The device's services were not found within ${timeoutMs / 1000} s`));
+            }, timeoutMs);
         });
         try {
             return await Promise.race([

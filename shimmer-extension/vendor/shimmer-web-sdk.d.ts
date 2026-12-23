@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.49";
+declare const SDK_VERSION = "0.5.49+5f3aac0";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -612,7 +612,9 @@ declare class WebBluetoothTransport implements ShimmerTransport {
      * Chrome on Windows it is then let go of, which takes about 5 s, and the next
      * `connect()` to the same device, through any transport, waits for that: see
      * `heldLink.ts`. A service still not found after 45 s fails the connection
-     * too. {@link disconnect} ends a `connect()` that is running.
+     * too, and is let go of in the same way. After a link that was up drops, that
+     * is 3 s for a connection that Windows looks to be holding.
+     * {@link disconnect} ends a `connect()` that is running.
      */
     connect(): Promise<void>;
     private _open;
