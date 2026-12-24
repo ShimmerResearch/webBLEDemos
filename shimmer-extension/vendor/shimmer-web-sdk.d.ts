@@ -7,7 +7,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-declare const SDK_VERSION = "0.5.49+5f3aac0";
+declare const SDK_VERSION = "0.5.49+fc41c77";
 
 /**
  * Discriminated kind tag for a data field in an ObjectCluster.
@@ -579,8 +579,8 @@ declare class WebBluetoothTransport implements ShimmerTransport {
     private _notifyIsAcknowledged;
     /** The `connect()` now running, if any. */
     private _opening;
-    /** The last `connect()` left its link to be let go of: it is no longer this
-     * transport's to close. */
+    /** The link was lost, or the last `connect()` left it to be let go of, or to a later
+     * try: whatever connection the page has now is not this transport's to close. */
     private _linkGivenUp;
     private readonly _notifyCbs;
     private readonly _flowCbs;
@@ -609,15 +609,20 @@ declare class WebBluetoothTransport implements ShimmerTransport {
      * Choose the device if there is none yet, connect to it and subscribe.
      *
      * A connection that drops before its service is found fails at once. In
-     * Chrome on Windows it is then let go of, which takes about 5 s, and the next
-     * `connect()` to the same device, through any transport, waits for that: see
-     * `heldLink.ts`. A service still not found after 45 s fails the connection
-     * too, and is let go of in the same way. After a link that was up drops, that
-     * is 3 s for a connection that Windows looks to be holding.
+     * Chrome on Windows it is then let go of, and the next `connect()` to the same
+     * device, through any transport, waits for the link to end: about 3 s, or up to
+     * a minute with a paired device that another program has open. It gives up on
+     * that link after 75 s, and fails if it loses three new ones after it. See
+     * `heldLink.ts`. A service still not found after 45 s fails the
+     * connection too, and is let go of in the same way. After a link that was up
+     * drops, that is 3 s for a connection that Windows looks to be holding.
+     * There, a `connect()` soon after {@link disconnect} waits in the same way for
+     * the link that was closed to end, and lets go of one still up after 4 s.
      * {@link disconnect} ends a `connect()` that is running.
      */
     connect(): Promise<void>;
     private _open;
+    private _openLink;
     /** The service, or the connection failed and closed if it is not to be found. */
     private _findService;
     /**
@@ -2598,20 +2603,20 @@ declare function expectedVerisenseStreamSensorIdsFromConfig(op: Uint8Array | nul
 declare const VERISENSE_PPG_ENABLE_KEYS: readonly string[];
 /**
  * The first firmware on which a Pulse+ with the MAX32674C algorithm hub
- * (SR68-9 and later) streams raw PPG without the hub's algorithm running.
- * `null` while no release carries the fix (DEV-1610): until then every
- * firmware needs it.
+ * (SR68-9 and later) streams raw PPG without Algorithm Hub (`ALGO_HUB_EN`)
+ * enabled: verisense-firmware 2.02.000 (DEV-1610, its PR #730).
  *
- * On those boards the MAX86176 is wired to the hub, and up to v2.01.005 the hub
+ * On those boards the MAX86176 is wired to the hub, and up to v2.01.006 the hub
  * measures nothing unless its algorithm runs: a PPG channel enabled on its own,
  * or with the algorithm in report mode 0, streams no samples at all.
  *
- * The fix runs the hub's algorithm for every PPG start, never hands the hub
- * report mode 0, and turns AEC on whenever PPG runs. So on that firmware PPG
- * needs no Algorithm Hub tick, and report mode 0 or AEC off with PPG on no
- * longer leave the hub silent or saturated ({@link checkVerisenseAlgorithmHubConfig}).
+ * From 2.02.000 the firmware runs the hub's algorithm for every PPG start, never
+ * hands the hub report mode 0, and turns AEC on whenever green, IR or red PPG
+ * runs. So PPG needs no Algorithm Hub tick there, and report mode 0 or AEC off
+ * with PPG on no longer leave the hub silent or saturated
+ * ({@link checkVerisenseAlgorithmHubConfig}).
  */
-declare const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW: VerisenseFirmwareVersion | null;
+declare const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW: VerisenseFirmwareVersion;
 /**
  * Whether raw PPG on this sensor needs the algorithm hub running
  * (`ALGO_HUB_EN`, with a report mode and AEC; see
@@ -2622,8 +2627,9 @@ declare const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW: VerisenseFirmwareVersi
  * unknown version. False on every other board, and when the hardware is
  * unknown: a model that may have no hub is never given one.
  *
- * `fixedFrom` defaults to that constant; a test, or a host that knows of a
- * newer release, can pass another.
+ * `fixedFrom` defaults to that constant. A test, or a host whose sensor runs a
+ * build with the fix under another number, can pass a different one; `null`
+ * means no firmware has the fix.
  */
 declare function verisensePpgNeedsAlgorithmHub(hardware: VerisenseHardwareRevisionSource | null | undefined, fw: Partial<VerisenseFirmwareVersion> | null | undefined, fixedFrom?: VerisenseFirmwareVersion | null): boolean;
 type VerisenseAlgorithmHubConfigIssueCode = 
@@ -2662,11 +2668,15 @@ declare function checkVerisenseAlgorithmHubConfig(op: Uint8Array | null | undefi
 /**
  * The first firmware that honours the LSM6DSV operating-mode fields
  * (`LSM6DSV_OP_MODE_XL`, `LSM6DSV_OP_MODE_G`) and runs a rate the selected mode
- * lacks at one it has (DEV-1638). `null` while no release carries it: until
- * then every firmware runs both sensors in high-performance mode, and passes
- * accel or gyro code 1 to the chip unchanged.
+ * lacks at one it has: verisense-firmware 2.02.000 (DEV-1638, its PR #741).
+ * Older firmware runs both sensors in high-performance mode, and passes accel or
+ * gyro code 1 to the chip unchanged.
+ *
+ * The decoder needs no such gate. The firmware corrects the rate codes before it
+ * saves a config, and again when it loads one saved by older firmware, so the
+ * codes it reports back are the rates that run.
  */
-declare const VERISENSE_LSM6DSV_OP_MODES_MIN_FW: VerisenseFirmwareVersion | null;
+declare const VERISENSE_LSM6DSV_OP_MODES_MIN_FW: VerisenseFirmwareVersion;
 /** `LSM6DSV_OP_MODE_XL` codes (operational-config byte 18 bits 7..6). */
 declare const VERISENSE_LSM6DSV_OP_MODE_XL: Readonly<{
     readonly HIGH_PERFORMANCE: 0;
@@ -2723,7 +2733,8 @@ interface VerisenseLsm6dsvConfigIssue {
 declare function checkVerisenseLsm6dsvConfig(op: Uint8Array | null | undefined, ctx?: {
     hardware?: VerisenseHardwareRevisionSource | null;
     firmware?: Partial<VerisenseFirmwareVersion> | null;
-    /** Defaults to {@link VERISENSE_LSM6DSV_OP_MODES_MIN_FW}. */
+    /** Defaults to {@link VERISENSE_LSM6DSV_OP_MODES_MIN_FW}; `null` means no
+     * firmware honours the fields. */
     fixedFrom?: VerisenseFirmwareVersion | null;
 }): VerisenseLsm6dsvConfigIssue[];
 
@@ -21131,8 +21142,9 @@ declare function updateVerisenseDfuImageWithRetry(dfu: SecureDfuLike, device: Bl
  * fails with "GATT operation failed for unknown reason", typically on the
  * first GATT operation after a connect that follows a disconnect. Before each
  * retry the GATT connection is fully torn down so the next attempt starts
- * from a clean link. In Chrome on Windows, a link that dropped before its
- * services were found is let go of first, which takes about 5 s (DEV-1844).
+ * from a clean link. In Chrome on Windows the retry waits for that link to end:
+ * about 3 s, or longer with a paired device (DEV-1878). One that dropped before
+ * its services were found is let go of first (DEV-1844).
  * Protocol errors (e.g. "Unsupported device") are not retried. Resolves like
  * setDfuMode: the device when it is already in bootloader mode, or null after
  * the buttonless reboot command has been sent.

@@ -9,7 +9,7 @@
  * from it by the Bump step in cut-release.yml — the release bumps this file
  * as well as package.json, so a published bundle reports its own version.
  */
-const SDK_VERSION = '0.5.49+5f3aac0';
+const SDK_VERSION = '0.5.49+fc41c77';
 
 /**
  * Container for a single decoded sensor frame.
@@ -394,7 +394,8 @@ function isUniformByteArray(bytes, value) {
  * A device can miss the start of a connection, which then drops within about
  * 100 ms (HCI reason 0x3E). In Chrome on Windows, Windows opens the link again
  * by itself a few milliseconds later, and holds it for about half a minute, or
- * longer while the page waits on it.
+ * longer while the page waits on it. One was still held after 130 s that the page
+ * had not asked for.
  * The page has been told that the device is disconnected, so from then on:
  *
  * - `gatt.connect()` resolves at once, on the link Windows holds;
@@ -402,35 +403,68 @@ function isUniformByteArray(bytes, value) {
  * - `gatt.disconnect()` does nothing, because the page is not "connected".
  *
  * So every later try hangs. The cure is to connect, which makes the page
- * "connected", hold that for a moment, then disconnect, and give Windows time
- * to let go.
+ * "connected", hold that for a moment, then disconnect, and wait for the link to
+ * end. See {@link letGo} and {@link untilLinkEnds}.
  *
  * A link that had been up can be held in the same way when it drops, but mostly
  * is not, and letting go costs over 5 s. So the next connection says which it
  * is: one that is there at once is Windows' own, and its services are given a
  * short time to be found before it is let go of. See {@link connectGatt}.
  *
+ * A good link that the page closes stays up in Windows for as long as one that
+ * was let go of, and a connection made meanwhile joins it and is refused when it
+ * ends. So that is waited for too. See {@link closeLink}. A Verisense ends the link
+ * itself when the client disconnects, and Windows can open it again then too: in 21 of
+ * 135 cycles on the SR68-10 below, and in 3 of 26 on the SR61-6. Four of those were
+ * still up 45 s later or more, and ended 2 to 7 s after they were let go of.
+ *
  * Kept by device rather than by transport, because a client makes a new
  * transport for each try, and the DFU helpers have none.
  *
- * Measured on 2026-12-22 in Chrome 159 on Windows 11, with an SR61-6 asked over
- * USB to end the link as Chrome connected, and the radio traced. Windows let go
- * in 10 of 10, and the next try connected in 5 of 5. Without the cure it was
- * still pending after 45 s.
+ * Why the lookup never settles: Chrome looks for services only on a handle of
+ * its own, taken by `gatt.connect()`. It takes none while it believes the device
+ * is connected, and it believes so from the moment Windows opens the link again.
+ * `gatt.disconnect()` closes the handle but not the belief, which lasts until the
+ * radio link ends (Chromium's `BluetoothDeviceWinrt::IsGattConnected`; seen in
+ * the log of Chrome 159, DEV-1878).
  *
- * Its live link was then dropped 80 times. Windows held it 11 times, and it was
- * let go of each time: back in 11.5 to 12.5 s, or 17.4 s once where the next
- * connection dropped as it opened. The others took 3.4 to 4.4 s, or 9.5 s where
- * that happened. No good link was cut short.
+ * How long that takes is up to every program on the computer that has the device
+ * open. With none, Windows ended the link 3.1 s after Chrome let go. A paired
+ * device was kept for up to 58 s, and with no browser running too. Each of those
+ * slow releases came 3 s after another program, which looks to open every paired
+ * device whose link comes up, closed a batch of handles. A page cannot hurry
+ * that, but it can hear the link end, and connect then. The fixed wait before
+ * this, 5 s, was too short for that device and too long for any other.
  *
- * HARDWARE-VERIFY: not exercised on hardware through the DFU helpers, or with a
- * Shimmer3R. Not seen, and not looked for, on another platform.
+ * Measured in Chrome 159 on Windows 11, with the radio traced, on an SR61-6 that
+ * is not paired, an SR68-10 paired with a passkey, and a Shimmer3R (DEV-1844,
+ * DEV-1848, DEV-1847, DEV-1878). With the wait for the link's end, on the first two:
+ * 21 of 21 links let go of were followed by a good one, 20 of them within 1.5 s of
+ * the end. For the other, Windows did not ask the radio for a connection for 39 s.
+ *
+ * HARDWARE-VERIFY: the wait for the link's end has not run on a Shimmer3R, nor with
+ * a passkey typed for the first time. Nothing here has been exercised with a device
+ * carried out of range. Not seen, and not looked for, on another platform.
  *
  * Package-internal: not exported from the package.
  */
-/** How long Windows is given to let the link go once Chrome has: it took 3.0 to
- * 3.5 s, each time it was timed. */
-const LET_GO_MS = 5000;
+/** How long a link that Chrome has let go of may take to end. The longest
+ * measured was 58 s, on a paired device that another program had open. */
+const LINK_END_LIMIT_MS = 75000;
+/** Between the end of that link and the next connection, so that links which end
+ * as soon as they open are not asked for without a pause. */
+const LINK_ENDED_PAUSE_MS = 50;
+/** How long a link that the page closed may stay up before it is let go of. One that
+ * Windows holds needs that. One that is ending does so 3.0 to 3.4 s after it was
+ * closed, or later if another program has the device open, and is none the worse.
+ * Only once in a try, until a new link is lost: a new one is seldom there at once (1 of
+ * 590 on the bench), and then has {@link NEW_LINK_MS} the next time. */
+const STILL_UP_MS = 4000;
+/** The same for a connection that was not there at once. It can be a new link, on
+ * which someone is typing a passkey: they have as long as on any other, past
+ * {@link LINK_END_LIMIT_MS} if need be. One on a held link took 196 ms once, and waits
+ * this long too. */
+const NEW_LINK_MS = 45000;
 /** How long the connection made to let go may take, its hold included. Where
  * Windows holds the link it is there at once. */
 const LET_GO_CONNECT_MS = 2000;
@@ -440,16 +474,31 @@ const LET_GO_CONNECT_MS = 2000;
 const HOLD_MS = 500;
 /** How many connections are made to let go: such a one can drop too. */
 const LET_GO_TRIES = 3;
-/** A connection made in less than this was up already. After a drop, a held one
- * took 0 to 2 ms, 14 times, and one that Chrome had to open took 77 ms or more,
- * 123 times. Within about 0.2 s of the drop, a held one can still be coming up,
- * and is not told apart: `startAutoReconnect` waits longer than that. */
+/** A connection made in less than this was up already. After a drop, one on a
+ * link that Windows had opened took 0 to 21 ms, 51 times, and one that Chrome had
+ * to open took 57 ms or more, 190 times, but for two of 23 and 29 ms. Within about
+ * 0.2 s of the drop, a held one can still be coming up, and is not told apart:
+ * `startAutoReconnect` waits longer than that. */
 const AT_ONCE_MS = 30;
+/** A new link that is lost within this dropped as it opened. Those took about 100 ms. */
+const DROPS_AS_IT_OPENS_MS = 250;
+/** How many new links a try may lose, soon or late, before it fails. */
+const LOST_LIMIT = 3;
 const links = new WeakMap();
 function linkOf(device) {
     let link = links.get(device);
-    if (!link)
-        links.set(device, (link = { tries: 0, lettingGo: null, dropped: false }));
+    if (!link) {
+        link = {
+            tries: 0,
+            lettingGo: null,
+            dropped: false,
+            maybeHeld: false,
+            ending: null,
+            letGoAt: 0,
+            opened: false,
+        };
+        links.set(device, link);
+    }
     return link;
 }
 /** Whether the browser says it runs on Windows. False with no `navigator`. */
@@ -458,7 +507,10 @@ function onWindows() {
     return /^win/i.test(n?.userAgentData?.platform ?? n?.platform ?? '');
 }
 const sleep$1 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Resolves once nothing is being let go of on `device`: at once if nothing is. */
+/**
+ * Resolves once nothing is being let go of on `device`: at once if nothing is.
+ * The link can still be up then: see {@link untilLinkEnds}.
+ */
 function whenLetGo(device) {
     return links.get(device)?.lettingGo ?? Promise.resolve();
 }
@@ -478,26 +530,190 @@ function linkDropped(device) {
 }
 /** Say that the services of a new connection to `device` were found. */
 function linkGood(device) {
-    linkOf(device).dropped = false;
+    const link = linkOf(device);
+    link.dropped = false;
+    link.maybeHeld = false;
+    link.ending = null;
+}
+/**
+ * Close the page's link to `device`, if it is up. On Windows the link itself stays
+ * up for about 3 s, or longer, as one that was let go of does, so the next
+ * connection waits for its end: see {@link untilLinkEnds}.
+ */
+function closeLink(device, ending = 'closed') {
+    const gatt = device.gatt;
+    if (!gatt?.connected)
+        return;
+    if (onWindows()) {
+        const link = linkOf(device);
+        link.ending = ending;
+        if (ending === 'let go')
+            link.letGoAt = Date.now();
+    }
+    gatt.disconnect();
+}
+/**
+ * Where a link to `device` was let go of or closed, wait for Windows to end it.
+ * For a try that has begun, before it connects. Resolves at once if there was
+ * none, and otherwise with the page connected, on a link whose services were found.
+ *
+ * Until the link ends, a `gatt.connect()` is there at once and good for one
+ * thing: a lookup on it fails when the link ends. It keeps nothing open, because
+ * Chrome takes no handle for it.
+ *
+ * A link that Windows holds does not end by itself, and looks the same. So one that
+ * the page closed, and that is still up after {@link STILL_UP_MS}, is let go of.
+ *
+ * Only the services show that a link is good. A lookup fails when the last link ends,
+ * and when a new one is lost, which a try puts up with {@link LOST_LIMIT} times. Nor does the time a connection takes tell a new
+ * link from the last one, which took 4 to 430 ms just after the page had closed its side.
+ *
+ * A page can also give up on the try by calling `gatt.disconnect()` itself, as the
+ * `abandon` of `startAutoReconnect` can. The try then fails, and leaves the wait to the
+ * next one: to go on would open a link that nobody wants. The lookup tells it from a
+ * drop. It failed within 7 ms of a drop, 57 times of 57. After the page's own
+ * disconnect it was still pending 0.7 s later, 88 times of 88, until the link ended.
+ *
+ * @param isLatestTry what {@link beginTry} returned
+ * @param cancelled rejects if the try is given up on
+ */
+async function untilLinkEnds(device, isLatestTry, cancelled) {
+    const link = linkOf(device);
+    const gatt = device.gatt;
+    if (!link.ending || !gatt)
+        return;
+    const orCancelled = (...work) => Promise.race(cancelled ? [cancelled, ...work] : work);
+    // From when the page is connected: a device out of reach can take any time to get there.
+    let until = 0;
+    let refused = false;
+    let cutShort = false;
+    let droppedAsItOpened = false;
+    let lost = 0;
+    // Let go of or closed now, the last link ends by itself. A newer one may be held.
+    const endingIfClosed = () => (link.ending === 'let go' && !link.opened ? 'let go' : 'closed');
+    for (;;) {
+        const had = gatt.connected;
+        const asked = Date.now();
+        try {
+            await gatt.connect();
+        }
+        catch (e) {
+            // The last link has ended, and the device missed the start of the new one before
+            // Chrome could say it was connected. That was over in 0.3 s, and Windows did not
+            // open it again, 3 times of 3. So once is no reason to fail.
+            if (refused || !isLatestTry())
+                throw e;
+            refused = true;
+            await orCancelled(sleep$1(LINK_ENDED_PAUSE_MS));
+            continue;
+        }
+        const now = Date.now();
+        until || (until = now + LINK_END_LIMIT_MS);
+        // Where the page was connected already, an earlier try made this connection.
+        if (!had)
+            link.opened = now - asked >= AT_ONCE_MS;
+        // One let go of so long ago has ended, and Windows can have opened another since.
+        if (now - link.letGoAt > LINK_END_LIMIT_MS)
+            link.ending = 'closed';
+        let wait = NEW_LINK_MS;
+        if (link.ending === 'let go') {
+            wait = link.opened ? Math.max(until - now, NEW_LINK_MS) : until - now;
+        }
+        else if (droppedAsItOpened) {
+            wait = STILL_UP_MS; // held, however long it took: one took 161 ms
+        }
+        else if (!link.opened && !cutShort) {
+            wait = STILL_UP_MS;
+            cutShort = true;
+        }
+        const timers = [];
+        const after = (ms, what) => new Promise((resolve) => timers.push(setTimeout(() => resolve(what), ms)));
+        let onDisconnected = () => { };
+        const closedByPage = new Promise((resolve) => {
+            onDisconnected = () => void after(LINK_ENDED_PAUSE_MS, 'closed by the page').then((what) => {
+                if (!gatt.connected || !isLatestTry())
+                    resolve(what);
+            });
+        });
+        device.addEventListener('gattserverdisconnected', onDisconnected);
+        let failure;
+        let outcome;
+        try {
+            const looked = gatt.getPrimaryServices().then(() => 'answered', (e) => {
+                failure = e;
+                return 'answered';
+            });
+            outcome = await orCancelled(looked, after(wait, 'not answered'), closedByPage);
+        }
+        catch (e) {
+            if (isLatestTry())
+                closeLink(device, endingIfClosed());
+            throw e;
+        }
+        finally {
+            timers.forEach(clearTimeout);
+            device.removeEventListener('gattserverdisconnected', onDisconnected);
+        }
+        if (!isLatestTry())
+            throw new Error('A later connect() to the device has taken over');
+        if (outcome === 'closed by the page') {
+            link.ending = endingIfClosed();
+            throw new Error('The device was disconnected while it was connecting');
+        }
+        if (outcome === 'answered' && gatt.connected)
+            break;
+        droppedAsItOpened = false;
+        if (outcome === 'not answered') {
+            closeLink(device, 'let go');
+        }
+        else {
+            // The last link has ended, or a new one is lost. The next one there at once can be
+            // one that Windows opened by itself and holds.
+            droppedAsItOpened = link.opened && Date.now() - now < DROPS_AS_IT_OPENS_MS;
+            // One that was let go of can take a while to join, and is no new one.
+            if (droppedAsItOpened || (link.opened && link.ending === 'closed')) {
+                cutShort = false;
+                lost++;
+            }
+            link.ending = 'closed';
+            if (lost === LOST_LIMIT) {
+                letGo(device);
+                throw failure;
+            }
+        }
+        if (Date.now() >= until) {
+            if (outcome !== 'not answered')
+                letGo(device);
+            throw new Error(`The device's services were not found within ${LINK_END_LIMIT_MS / 1000} s: ` +
+                'the computer still holds the last connection');
+        }
+        await orCancelled(sleep$1(LINK_ENDED_PAUSE_MS));
+    }
+    linkGood(device);
 }
 /**
  * Connect to `device`, and say whether the link looks like one that Windows
  * opened by itself after the last one dropped. Such a link can be good, so it is
- * only a reason to look for its services for less time.
+ * only a reason to look for its services for less time. Where the page is connected
+ * already, by an earlier try, that one's connection is the one meant.
  */
 async function connectGatt(device) {
     const gatt = device.gatt;
-    // Where the page is connected already, connect() is at once on any link.
-    const suspect = onWindows() && linkOf(device).dropped && !gatt.connected;
+    const link = linkOf(device);
+    const had = gatt.connected;
+    const suspect = onWindows() && link.dropped;
     const asked = Date.now();
     const server = await gatt.connect();
-    return { server, maybeHeld: suspect && Date.now() - asked < AT_ONCE_MS };
+    if (!had)
+        link.maybeHeld = suspect && Date.now() - asked < AT_ONCE_MS;
+    return { server, maybeHeld: link.maybeHeld };
 }
 /**
  * Close a connection whose services were not found, whether it dropped or is
  * still up, and on Windows have it let go of. Not waited for by the try that
- * failed: the next one waits, with {@link whenLetGo}. It runs with no other try
- * to come as well, because a device that is held cannot be found again.
+ * failed: the next one waits, with {@link whenLetGo} and {@link untilLinkEnds}. It
+ * runs with no other try to come as well, because a device that is held cannot be
+ * found again.
  *
  * Not for a link that the host itself closed.
  */
@@ -506,13 +722,14 @@ function letGo(device) {
     const gatt = device.gatt;
     // The next connection is not cut short again, whatever comes of this.
     link.dropped = false;
+    link.maybeHeld = false;
     if (!gatt)
         return;
     if (!onWindows()) {
-        if (gatt.connected)
-            gatt.disconnect();
+        closeLink(device);
         return;
     }
+    link.opened = false;
     link.lettingGo ?? (link.lettingGo = (async () => {
         const { tries } = link;
         // One that connects late is closed too, unless a later try has come to use it.
@@ -521,11 +738,10 @@ function letGo(device) {
                 await gatt.connect();
                 await sleep$1(HOLD_MS);
             }
-            if (gatt.connected && link.tries === tries)
-                gatt.disconnect();
+            if (link.tries === tries)
+                closeLink(device, 'let go');
         })().catch(() => { });
         await Promise.race([closed, sleep$1(LET_GO_CONNECT_MS)]);
-        await sleep$1(LET_GO_MS);
         link.lettingGo = null;
     })());
 }
@@ -551,6 +767,7 @@ function newOpening() {
     whenEnded.catch(() => { });
     return {
         ended: false,
+        overtaken: () => false,
         whenEnded,
         end() {
             this.ended = true;
@@ -586,8 +803,8 @@ class WebBluetoothTransport {
         this._notifyIsAcknowledged = false;
         /** The `connect()` now running, if any. */
         this._opening = null;
-        /** The last `connect()` left its link to be let go of: it is no longer this
-         * transport's to close. */
+        /** The link was lost, or the last `connect()` left it to be let go of, or to a later
+         * try: whatever connection the page has now is not this transport's to close. */
         this._linkGivenUp = false;
         this._notifyCbs = new Set();
         this._flowCbs = new Set();
@@ -630,6 +847,8 @@ class WebBluetoothTransport {
             if (this._device && (this._service || !this._opening)) {
                 if (this._service)
                     linkDropped(this._device);
+                if (!this._device.gatt?.connected)
+                    this._linkGivenUp = true;
                 this._device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
             }
             for (const cb of this._disconnectCbs) {
@@ -692,11 +911,15 @@ class WebBluetoothTransport {
      * Choose the device if there is none yet, connect to it and subscribe.
      *
      * A connection that drops before its service is found fails at once. In
-     * Chrome on Windows it is then let go of, which takes about 5 s, and the next
-     * `connect()` to the same device, through any transport, waits for that: see
-     * `heldLink.ts`. A service still not found after 45 s fails the connection
-     * too, and is let go of in the same way. After a link that was up drops, that
-     * is 3 s for a connection that Windows looks to be holding.
+     * Chrome on Windows it is then let go of, and the next `connect()` to the same
+     * device, through any transport, waits for the link to end: about 3 s, or up to
+     * a minute with a paired device that another program has open. It gives up on
+     * that link after 75 s, and fails if it loses three new ones after it. See
+     * `heldLink.ts`. A service still not found after 45 s fails the
+     * connection too, and is let go of in the same way. After a link that was up
+     * drops, that is 3 s for a connection that Windows looks to be holding.
+     * There, a `connect()` soon after {@link disconnect} waits in the same way for
+     * the link that was closed to end, and lets go of one still up after 4 s.
      * {@link disconnect} ends a `connect()` that is running.
      */
     async connect() {
@@ -720,8 +943,28 @@ class WebBluetoothTransport {
         const device = this._device;
         await Promise.race([opening.whenEnded, whenLetGo(device)]);
         const isLatestTry = beginTry(device);
+        opening.overtaken = () => !isLatestTry();
         this._linkGivenUp = false;
         this._service = null;
+        try {
+            await this._openLink(device, opening, isLatestTry);
+        }
+        catch (e) {
+            // The link is the later try's, and a disconnect() to clean up after this one
+            // must leave it alone.
+            if (opening.overtaken() && this._opening === opening)
+                this._linkGivenUp = true;
+            throw e;
+        }
+    }
+    async _openLink(device, opening, isLatestTry) {
+        // Before listening for drops: the end of that link is no drop of this one.
+        await untilLinkEnds(device, isLatestTry, opening.whenEnded).catch((e) => {
+            // It has closed the link, or is having it let go of.
+            if (this._opening === opening)
+                this._linkGivenUp = true;
+            throw e;
+        });
         // Register the link-drop listener before connecting so an immediate drop is
         // never missed.
         device.addEventListener('gattserverdisconnected', this._onGattServerDisconnected);
@@ -736,9 +979,10 @@ class WebBluetoothTransport {
         if (opening.ended) {
             // Connected after disconnect(), which had no link to close.
             if (isLatestTry())
-                server.disconnect();
+                closeLink(device);
             return opening.whenEnded;
         }
+        this._linkGivenUp = false;
         this._server = server;
         this._service = await this._findService(device, server, opening, maybeHeld ? FIND_SERVICE_IF_HELD_TIMEOUT_MS : FIND_SERVICE_TIMEOUT_MS);
         linkGood(device);
@@ -760,7 +1004,7 @@ class WebBluetoothTransport {
                 this._log('flow-control characteristic unavailable (continuing)', e);
             }
         }
-        this._log('connected', this._device.name ?? '(unnamed)', this._notifyIsAcknowledged ? '(acknowledged/indicate subscription)' : '(notify subscription)');
+        this._log('connected', device.name ?? '(unnamed)', this._notifyIsAcknowledged ? '(acknowledged/indicate subscription)' : '(notify subscription)');
     }
     /** The service, or the connection failed and closed if it is not to be found. */
     async _findService(device, server, opening, timeoutMs) {
@@ -786,7 +1030,8 @@ class WebBluetoothTransport {
                 // This connection is over, and the letting go makes one of its own.
                 device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
                 this._linkGivenUp = true;
-                letGo(device);
+                if (!opening.overtaken())
+                    letGo(device);
             }
             throw e;
         }
@@ -839,7 +1084,8 @@ class WebBluetoothTransport {
             new Error(`No subscribable device → host characteristic (tried ${candidates.join(', ')})`));
     }
     async disconnect() {
-        this._opening?.end();
+        const opening = this._opening;
+        opening?.end();
         try {
             if (this._notifyChar) {
                 try {
@@ -862,8 +1108,9 @@ class WebBluetoothTransport {
             if (this._device) {
                 this._device.removeEventListener('gattserverdisconnected', this._onGattServerDisconnected);
             }
-            if (!this._linkGivenUp && this._device?.gatt?.connected)
-                this._device.gatt.disconnect();
+            // Nor is a link this transport's to close where a later try began before it was up.
+            if (!this._linkGivenUp && !opening?.overtaken() && this._device)
+                closeLink(this._device);
         }
         finally {
             this._server = null;
@@ -37908,7 +38155,7 @@ const VERISENSE_OPERATIONAL_FIELD_SCHEMA = [
         // firmware before VERISENSE_LSM6DSV_OP_MODES_MIN_FW, run high-performance.
         key: 'LSM6DSV_OP_MODE_XL',
         label: 'LSM6DSV Accel Mode',
-        desc: 'Accel operating mode. Low-power modes average 2, 4 or 8 samples and have only 1.875, 15, 30, 60, 120 and 240 Hz. Firmware without DEV-1638 ignores this and runs high-performance.',
+        desc: 'Accel operating mode. Low-power modes average 2, 4 or 8 samples and have only 1.875, 15, 30, 60, 120 and 240 Hz. Firmware before 2.02.000 ignores this and runs high-performance.',
         kind: 'bit',
         index: OP_IDX.LSM6DSV_CFG_0,
         shift: 6,
@@ -37993,7 +38240,7 @@ const VERISENSE_OPERATIONAL_FIELD_SCHEMA = [
         // DEV-1638. Byte 20 bit 2 was unused and 0.
         key: 'LSM6DSV_OP_MODE_G',
         label: 'LSM6DSV Gyro Mode',
-        desc: 'Gyro operating mode. Low-power has 7.5 to 240 Hz only. Firmware without DEV-1638 ignores this and runs high-performance.',
+        desc: 'Gyro operating mode. Low-power has 7.5 to 240 Hz only. Firmware before 2.02.000 ignores this and runs high-performance.',
         kind: 'bit',
         index: OP_IDX.LSM6DSV_CFG_2,
         shift: 2,
@@ -38658,17 +38905,18 @@ const VERISENSE_OPERATIONAL_FIELD_SCHEMA = [
     {
         key: 'ALGO_REPORT_MODE',
         label: 'Algo Report Mode',
-        // 0 is not a sensorhub_report_mode_t: the firmware hands it to the hub as
-        // algorithm mode 0, which runs nothing, and the hub then sends no samples
-        // at all - no algorithm output and no raw PPG (DEV-1610). A blank config
-        // holds 0, so it is listed rather than shown as an unknown value.
-        desc: 'Sensor-hub report mode. Off (0) means the hub sends no samples: no heart rate and no PPG.',
+        // 0 is not a sensorhub_report_mode_t: firmware before 2.02.000 hands it to
+        // the hub as algorithm mode 0, which runs nothing, and the hub then sends no
+        // samples at all - no algorithm output and no raw PPG. From 2.02.000 the
+        // firmware sends Basic instead (DEV-1610). A blank config holds 0, so it is
+        // listed rather than shown as an unknown value.
+        desc: 'Sensor-hub report mode. On firmware before 2.02.000, Off (0) means the hub sends no samples: no heart rate and no PPG. From 2.02.000 it runs as Basic.',
         kind: 'bit',
         index: OP_IDX.ALGO_REPORT_MODE_RATE,
         shift: 0,
         width: 2,
         options: [
-            [0, 'Off (no samples)'],
+            [0, 'Off (no samples; Basic from firmware 2.02.000)'],
             [1, 'Basic'],
             [2, 'Extended'],
         ],
@@ -38685,7 +38933,7 @@ const VERISENSE_OPERATIONAL_FIELD_SCHEMA = [
     {
         key: 'ALGO_AEC_ENABLE',
         label: 'Algo Auto Exposure Control (AEC)',
-        desc: 'Enable the WHRM/SpO2 automatic exposure control (AEC) loop for the optical PPG AFE. Not related to ECG.',
+        desc: 'Enable the WHRM/SpO2 automatic exposure control (AEC) loop for the optical PPG AFE. Not related to ECG. From firmware 2.02.000 it is on whenever green, IR or red PPG is recorded, whatever this says.',
         kind: 'bit',
         index: OP_IDX.ALGO_CONTROL,
         shift: 0,
@@ -39495,20 +39743,24 @@ const VERISENSE_PPG_ENABLE_KEYS = [
 ];
 /**
  * The first firmware on which a Pulse+ with the MAX32674C algorithm hub
- * (SR68-9 and later) streams raw PPG without the hub's algorithm running.
- * `null` while no release carries the fix (DEV-1610): until then every
- * firmware needs it.
+ * (SR68-9 and later) streams raw PPG without Algorithm Hub (`ALGO_HUB_EN`)
+ * enabled: verisense-firmware 2.02.000 (DEV-1610, its PR #730).
  *
- * On those boards the MAX86176 is wired to the hub, and up to v2.01.005 the hub
+ * On those boards the MAX86176 is wired to the hub, and up to v2.01.006 the hub
  * measures nothing unless its algorithm runs: a PPG channel enabled on its own,
  * or with the algorithm in report mode 0, streams no samples at all.
  *
- * The fix runs the hub's algorithm for every PPG start, never hands the hub
- * report mode 0, and turns AEC on whenever PPG runs. So on that firmware PPG
- * needs no Algorithm Hub tick, and report mode 0 or AEC off with PPG on no
- * longer leave the hub silent or saturated ({@link checkVerisenseAlgorithmHubConfig}).
+ * From 2.02.000 the firmware runs the hub's algorithm for every PPG start, never
+ * hands the hub report mode 0, and turns AEC on whenever green, IR or red PPG
+ * runs. So PPG needs no Algorithm Hub tick there, and report mode 0 or AEC off
+ * with PPG on no longer leave the hub silent or saturated
+ * ({@link checkVerisenseAlgorithmHubConfig}).
  */
-const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW = null;
+const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW = {
+    major: 2,
+    minor: 2,
+    internal: 0,
+};
 /**
  * Whether raw PPG on this sensor needs the algorithm hub running
  * (`ALGO_HUB_EN`, with a report mode and AEC; see
@@ -39519,8 +39771,9 @@ const VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW = null;
  * unknown version. False on every other board, and when the hardware is
  * unknown: a model that may have no hub is never given one.
  *
- * `fixedFrom` defaults to that constant; a test, or a host that knows of a
- * newer release, can pass another.
+ * `fixedFrom` defaults to that constant. A test, or a host whose sensor runs a
+ * build with the fix under another number, can pass a different one; `null`
+ * means no firmware has the fix.
  */
 function verisensePpgNeedsAlgorithmHub(hardware, fw, fixedFrom = VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW) {
     const hw = getVerisenseHardwareRevision(hardware);
@@ -39566,8 +39819,11 @@ function checkVerisenseAlgorithmHubConfig(op, ctx = {}) {
     const ppgOn = VERISENSE_PPG_ENABLE_KEYS.some((k) => opBit(op, k));
     const fixedFrom = ctx.fixedFrom === undefined ? VERISENSE_HUB_PPG_WITHOUT_ALGORITHM_MIN_FW : ctx.fixedFrom;
     // Firmware with the DEV-1610 fix: it never hands the hub report mode 0, and
-    // turns AEC on whenever PPG runs.
+    // turns AEC on whenever green, IR or red PPG runs. It ignores PPG_BLUE_EN on
+    // these boards (they have no blue LED), so blue alone leaves AEC as the config
+    // has it (hubProfileFor and algoHubStream_ppgChannelsForConfig).
     const fixedFirmware = !!fixedFrom && !!ctx.firmware && compareVerisenseFirmwareVersion(ctx.firmware, fixedFrom) >= 0;
+    const firmwareTurnsAecOn = fixedFirmware && verisenseHubPpgChannels(op).length > 0;
     // With PPG_FW_CONTROL in force (DEV-1624) the firmware runs the PPG itself
     // and the hub's algorithm is not needed.
     const fwPpgControl = verisensePpgFwControlActive(op, ctx.firmware, ctx.hardware);
@@ -39590,7 +39846,7 @@ function checkVerisenseAlgorithmHubConfig(op, ctx = {}) {
     }
     // Run on an SR68-10 with v2.01.005 (DEV-1610, 29 Nov 2026): WHRM with AEC
     // off read 0xB7FFFF on every PPG sample, and the heart rate stuck at 60.0.
-    if (hubOn && !(fixedFirmware && ppgOn) && opFieldValue(op, 'ALGO_AEC_ENABLE') === 0) {
+    if (hubOn && !firmwareTurnsAecOn && opFieldValue(op, 'ALGO_AEC_ENABLE') === 0) {
         issues.push({
             code: 'algorithm-aec-off',
             message: 'Algorithm Hub is on with AEC off, so the PPG front end saturates and the PPG reads ' +
@@ -39602,11 +39858,19 @@ function checkVerisenseAlgorithmHubConfig(op, ctx = {}) {
 /**
  * The first firmware that honours the LSM6DSV operating-mode fields
  * (`LSM6DSV_OP_MODE_XL`, `LSM6DSV_OP_MODE_G`) and runs a rate the selected mode
- * lacks at one it has (DEV-1638). `null` while no release carries it: until
- * then every firmware runs both sensors in high-performance mode, and passes
- * accel or gyro code 1 to the chip unchanged.
+ * lacks at one it has: verisense-firmware 2.02.000 (DEV-1638, its PR #741).
+ * Older firmware runs both sensors in high-performance mode, and passes accel or
+ * gyro code 1 to the chip unchanged.
+ *
+ * The decoder needs no such gate. The firmware corrects the rate codes before it
+ * saves a config, and again when it loads one saved by older firmware, so the
+ * codes it reports back are the rates that run.
  */
-const VERISENSE_LSM6DSV_OP_MODES_MIN_FW = null;
+const VERISENSE_LSM6DSV_OP_MODES_MIN_FW = {
+    major: 2,
+    minor: 2,
+    internal: 0,
+};
 /** `LSM6DSV_OP_MODE_XL` codes (operational-config byte 18 bits 7..6). */
 const VERISENSE_LSM6DSV_OP_MODE_XL = Object.freeze({
     HIGH_PERFORMANCE: 0,
@@ -42798,7 +43062,7 @@ class VerisenseBleDevice extends BaseShimmerClient {
             const didDisconnect = await disconnected;
             if (!didDisconnect && disconnectAfterCommand && this.device?.gatt?.connected) {
                 try {
-                    this.device.gatt.disconnect();
+                    closeLink(this.device);
                 }
                 catch {
                     /* ignore */
@@ -42807,7 +43071,7 @@ class VerisenseBleDevice extends BaseShimmerClient {
         }
         else if (disconnectAfterCommand && this.device?.gatt?.connected) {
             try {
-                this.device.gatt.disconnect();
+                closeLink(this.device);
             }
             catch {
                 /* ignore */
@@ -44583,13 +44847,16 @@ async function updateVerisenseDfuImageWithRetry(dfu, device, image, options = {}
     const totalAttempts = normalizeAttempts(options.attempts);
     const retryDelayMs = options.retryDelayMs ?? VERISENSE_DFU_RETRY_DELAY_MS;
     for (let attemptsRemaining = totalAttempts;; attemptsRemaining--) {
+        await whenLetGo(device);
+        const isLatestTry = beginTry(device);
         try {
-            await whenLetGo(device);
-            beginTry(device);
+            await untilLinkEnds(device, isLatestTry);
             await dfu.update(device, image.initData, image.imageData);
             return;
         }
         catch (error) {
+            if (!isLatestTry())
+                throw error; // the link is a later connect()'s
             const dropped = droppedAsItOpened(device, error);
             if (dropped)
                 letGo(device);
@@ -44610,8 +44877,9 @@ async function updateVerisenseDfuImageWithRetry(dfu, device, image, options = {}
  * fails with "GATT operation failed for unknown reason", typically on the
  * first GATT operation after a connect that follows a disconnect. Before each
  * retry the GATT connection is fully torn down so the next attempt starts
- * from a clean link. In Chrome on Windows, a link that dropped before its
- * services were found is let go of first, which takes about 5 s (DEV-1844).
+ * from a clean link. In Chrome on Windows the retry waits for that link to end:
+ * about 3 s, or longer with a paired device (DEV-1878). One that dropped before
+ * its services were found is let go of first (DEV-1844).
  * Protocol errors (e.g. "Unsupported device") are not retried. Resolves like
  * setDfuMode: the device when it is already in bootloader mode, or null after
  * the buttonless reboot command has been sent.
@@ -44621,13 +44889,16 @@ async function setVerisenseDfuModeWithRetry(dfu, device, options = {}) {
     const retryDelayMs = options.retryDelayMs ?? VERISENSE_DFU_RETRY_DELAY_MS;
     const timeoutMs = options.setDfuModeTimeoutMs ?? VERISENSE_DFU_SET_MODE_TIMEOUT_MS;
     for (let attemptsRemaining = totalAttempts;; attemptsRemaining--) {
+        await whenLetGo(device);
+        const isLatestTry = beginTry(device);
         try {
-            await whenLetGo(device);
-            beginTry(device);
+            await untilLinkEnds(device, isLatestTry);
             const result = await promiseWithTimeout(dfu.setDfuMode(device), timeoutMs, 'Enter DFU mode');
             return result ?? null;
         }
         catch (error) {
+            if (!isLatestTry())
+                throw error; // the link is a later connect()'s
             const dropped = droppedAsItOpened(device, error);
             if (dropped)
                 letGo(device);
@@ -44639,9 +44910,8 @@ async function setVerisenseDfuModeWithRetry(dfu, device, options = {}) {
             options.onStatus?.(`Connection hiccup - retrying (${attemptLabel})...`);
             // Full connection-state reset so the retry starts from a clean link. One
             // that dropped is being let go of already.
-            if (!dropped && device.gatt?.connected) {
-                device.gatt.disconnect();
-            }
+            if (!dropped)
+                closeLink(device);
             await delay(retryDelayMs);
         }
     }
